@@ -68,7 +68,7 @@ priv fn dead_conn() -> Conn {
 /// accessors. The first failure stops the script; its code and message are
 /// returned/stored. Mirrors run_catched's error surface without the
 /// printing.
-priv fn Conn.run_script_text(mut conn: Conn, text: str) -> i32 needs { std.os.Libc, std.os.FdAtSys } {
+priv fn Conn.run_script_text(mut conn: Conn, text: str) -> i32 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
     let chunks = sqlb.db.split_statements(text)
     let db_o = conn.db.clone()
     if db_o is .Some(d) {

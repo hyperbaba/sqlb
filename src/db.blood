@@ -26,7 +26,7 @@ pub fn Db.open(path: str) -> Db needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys 
     return Db { store: store, schema: schema }
 }
 
-pub fn Db.close(move db: Db) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+pub fn Db.close(move db: Db) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
     sqlb.store.Store.close(move db.store)?
 }
 
@@ -136,7 +136,7 @@ pub fn stmt_complete(sql: str) -> bool {
 // running statements
 // ---------------------------------------------------------------------------
 
-priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
     // Transaction control first: it never touches the schema.
     if stmt is .Begin {
         sqlb.store.Store.begin(mut db.store)
@@ -212,7 +212,7 @@ priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.Stmt
 }
 
 /// Run exactly one statement.
-pub fn Db.run(mut db: Db, sql: str) -> sqlb.exec.StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+pub fn Db.run(mut db: Db, sql: str) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
     let stmts = sqlb.parser.parse_sql(sql)?
     if stmts.len() == 0 {
         return sqlb.exec.StmtResult.Done
@@ -226,7 +226,7 @@ pub fn Db.run(mut db: Db, sql: str) -> sqlb.exec.StmtResult needs { std.os.Libc,
 /// Run a whole script: split at top-level semicolons, run each statement
 /// in order, and collect the results. Each statement keeps its own text,
 /// so CREATE TABLE stores exactly what was typed.
-pub fn Db.run_script(mut db: Db, sql: str) -> Vec<sqlb.exec.StmtResult> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+pub fn Db.run_script(mut db: Db, sql: str) -> Vec<sqlb.exec.StmtResult> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
     let chunks = split_statements(sql)
     let out: Vec<sqlb.exec.StmtResult> = []
     let i: u64 = 0

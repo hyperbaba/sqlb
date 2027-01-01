@@ -208,6 +208,15 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.os.Libc, std.os.Fd
         }
     }
     let raw = std.os.into_raw(move fd)
+    // A hot journal (a crashed commit, or python's leftover) replays before
+    // anything reads the file: its pages are the pre-commit truth.
+    let _ = try { journal_recover(raw, size, path)?; true } catch {
+        e => {
+            let fd = std.os.from_raw(raw)
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
     let info = try { open_info(raw, size)? } catch {
         e => {
             let fd = std.os.from_raw(raw)
@@ -575,9 +584,192 @@ priv fn patch_fragmentation(mut page: Vec<u8>, pgno: u64, ps: u64) {
     page = out
 }
 
+// ---------------------------------------------------------------------------
+// Rollback journal
+// ---------------------------------------------------------------------------
+//
+// SQLite's rollback-journal format, reproduced byte for byte (verified
+// against CPython sqlite3 3.45.1's journals in both directions):
+//
+//   header (28 bytes, zero-padded to one 512-byte sector):
+//     0   8   magic d9 d5 05 f9 20 a1 63 d7 — or all zeros: python
+//             writes its header at COMMIT time, so a zero-string journal
+//             is a transaction interrupted before any db write landed
+//             (delete mode never touches the db file mid-transaction),
+//             and its replay is a no-op
+//     8   4   page count (-1 = all content to end of file)
+//     12  4   random nonce (the checksum seed; varies per journal)
+//     16  4   initial database size in pages
+//     20  4   sector size (512)
+//     24  4   page size
+//   records (from the sector boundary):
+//     4   page number (big-endian)
+//     N   the page's pre-transaction content
+//     4   checksum: nonce + page[N-200] + page[N-400] + ... (mod 2^32)
+//
+// sqlb builds the journal entirely at commit time: the db file is not
+// touched during a transaction, so every dirty page's original is still
+// on disk when the commit starts — no in-memory staging, no write_page
+// changes. The order is journal (+ durable write) → pages (+ fdatasync)
+// → unlink; a crash anywhere leaves a journal that replays the originals
+// (or harmlessly re-replays them). ROLLBACK needs no journal at all.
+
+/// The journal sector size (the header's zero-padding boundary).
+priv const JSECT: u64 = 512
+
+/// The journal's path: the database path with "-journal" appended.
+priv fn journal_path(path: str) -> str {
+    return "${path}-journal"
+}
+
+/// Append a big-endian u32 to the journal buffer.
+priv fn jpush4(mut j: std.bytes.Bytes, v: u64) {
+    j.push_byte(((v >> 24) & 0xff).to_u8())
+    j.push_byte(((v >> 16) & 0xff).to_u8())
+    j.push_byte(((v >> 8) & 0xff).to_u8())
+    j.push_byte((v & 0xff).to_u8())
+}
+
+/// The record checksum: the nonce plus every 200th byte of the page,
+/// walking back from N-200 — the sparse sample SQLite uses so a torn page
+/// write fails its checksum with high probability.
+priv fn journal_checksum(page: [u8], nonce: u64, pgsz: u64) -> u64 {
+    let n = (pgsz - 200) / 200 + 1
+    let c = nonce
+    let i: u64 = 0
+    while i < n {
+        c = (c + page[pgsz - 200 - i * 200].to_u64()) & 0xffffffff
+        i += 1
+    }
+    return c
+}
+
+/// Write this commit's journal: the pre-transaction content of every dirty
+/// page. Page 1 is already in the dirty set (commit patched its header).
+/// Call BEFORE the page writes — the originals are only on disk until then.
+priv fn journal_write(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+    let jpath = journal_path(s.path)
+    // A nonce that varies per journal: the change counter (bumped on every
+    // commit) mixed through a multiplier, so stale sectors from an older
+    // journal fail their checksum. SQLite uses a random nonce; what matters
+    // for the checksum is that it varies per journal.
+    let nonce = ((s.change_counter << 16) ^ s.change_counter ^ 0x9E3779B9) & 0xffffffff
+    let pgsz = s.page_size
+    let j = std.bytes.Bytes.new()
+    j.push_byte(0xd9)
+    j.push_byte(0xd5)
+    j.push_byte(0x05)
+    j.push_byte(0xf9)
+    j.push_byte(0x20)
+    j.push_byte(0xa1)
+    j.push_byte(0x63)
+    j.push_byte(0xd7)
+    jpush4(mut j, 0xffffffff) // page count: -1, all content to end of file
+    jpush4(mut j, nonce)
+    jpush4(mut j, s.npages) // initial size (best effort; recovery does not use it)
+    jpush4(mut j, JSECT)
+    jpush4(mut j, pgsz)
+    while j.len() < JSECT {
+        j.push_byte(0)
+    }
+    // One record per dirty page: its original content. A page allocated
+    // during this transaction has no original — a zero page stands in
+    // (replaying it is harmless; after a rollback it is unreferenced).
+    let targets = s.dirty.items_view().to_vec()
+    let ti: u64 = 0
+    while ti < targets.len() {
+        let pgno = targets[ti]
+        jpush4(mut j, pgno)
+        let orig = try { read_raw(s.raw, pgsz, pgno)? } catch {
+            _ => Vec.filled(pgsz, 0)
+        }
+        j.push_bytes(orig.view_of())
+        jpush4(mut j, journal_checksum(orig.view_of(), nonce, pgsz))
+        ti += 1
+    }
+    let jfd = std.sys.Fs.open(jpath, .ReadWriteCreate)?
+    let jrawfd = std.os.into_raw(move jfd)
+    let wn = std.os.FdAtSys.pwrite(jrawfd, j.view_of(), 0)?
+    if wn.to_u64() != j.len() {
+        fail StoreError.Corrupted { what: "short journal write" }
+    }
+    // The journal is durable before any db page is touched.
+    let _ = std.os.Libc.fdatasync(jrawfd)?
+    let jfd2 = std.os.from_raw(jrawfd)
+    std.sys.Fs.close_quiet(move jfd2)
+    return
+}
+
+/// Remove the journal after a durable commit. Best effort: a leftover
+/// journal replays idempotently on the next open.
+priv fn journal_remove(path: str) needs { std.sys.Fs } {
+    let jpath = journal_path(path)
+    let ok = try { std.sys.Fs.remove(jpath)?; true } catch { _ => false }
+    let _ = ok
+    return
+}
+
+/// Replay a hot journal — the aftermath of a crashed commit (or one python
+/// left behind). Called from Store.open BEFORE the header is read: the
+/// journal's pages are the pre-commit truth. A journal with the documented
+/// magic replays; one python wrote mid-transaction (zero magic) replays to
+/// a no-op because its db was never touched; garbage is removed.
+priv fn journal_recover(raw: i32, size: u64, path: str) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+    let jpath = journal_path(path)
+    if !std.sys.Fs.exists(jpath)? {
+        return
+    }
+    let jraw = std.sys.Fs.read(jpath)?
+    let jb = jraw.view_of()
+    let usable = false
+    if jraw.len() >= 28 {
+        let m0 = jb[0] == 0xd9 && jb[1] == 0xd5 && jb[2] == 0x05 && jb[3] == 0xf9 && jb[4] == 0x20 && jb[5] == 0xa1 && jb[6] == 0x63 && jb[7] == 0xd7
+        let z0 = jb[0] == 0 && jb[1] == 0 && jb[2] == 0 && jb[3] == 0 && jb[4] == 0 && jb[5] == 0 && jb[6] == 0 && jb[7] == 0
+        if m0 || z0 {
+            usable = true
+        }
+    }
+    if usable {
+        let pgsz = get4(jb, 24)
+        let sector = get4(jb, 20)
+        let nonce = get4(jb, 12)
+        let eff = if pgsz == 1 { 65536 } else { pgsz }
+        let pow2 = eff >= 512 && eff <= 65536 && (eff & (eff - 1)) == 0
+        if !pow2 {
+            usable = false
+        } else {
+            let start = if sector >= 28 && sector <= 65536 { sector } else { 512 }
+            if size > 0 {
+                let off = start
+                // Records replay until the first gap or checksum failure —
+                // a torn tail is simply not recovered.
+                while off + 4 + eff + 4 <= jraw.len() {
+                    let pgno = get4(jb, off)
+                    if pgno < 1 {
+                        break
+                    }
+                    let page = jb[off + 4 .. off + 4 + eff]
+                    if journal_checksum(page, nonce, eff) != get4(jb, off + 4 + eff) {
+                        break
+                    }
+                    let n = std.os.FdAtSys.pwrite(raw, page, ((pgno - 1) * eff).to_i64())?
+                    if n.to_u64() != eff {
+                        fail StoreError.Corrupted { what: "short journal page write" }
+                    }
+                    off += 4 + eff + 4
+                }
+            }
+        }
+    }
+    // The journal is spent either way: a replayed one is now redundant, an
+    // unusable one is garbage the next commit overwrites.
+    journal_remove(path)
+    return
+}
+
 /// Flush dirty pages, rebuild the freelist chain when it changed, and
 /// rewrite the page-1 header. A no-op when nothing changed.
-pub fn Store.commit(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+pub fn Store.commit(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
     if s.dirty.is_empty() && !s.fl_dirty {
         return
     }
@@ -628,6 +820,10 @@ pub fn Store.commit(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { 
     put4(mut p1, 96, VERSION_NUMBER)
     s.cache.insert(1, p1.clone())
     s.dirty.insert(1)
+    // Journal before the page writes: the originals are only on disk
+    // until the loop below overwrites them. A crash between the two leaves
+    // a hot journal that replays them on the next open.
+    journal_write(mut s)?
     // Write every dirty page, filling each b-tree page's fragmentation
     // byte on the way out (sqlite's integrity checker recomputes it).
     let targets = s.dirty.items_view().to_vec()
@@ -654,6 +850,10 @@ pub fn Store.commit(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { 
     let _ = std.os.Libc.fdatasync(s.raw)?
     s.dirty.clear()
     s.tx_active = false
+    // The commit is durable; the journal is spent. A crash before this
+    // unlink replays the journal on the next open — the commit is simply
+    // undone, which is the safe side.
+    journal_remove(s.path)
 }
 
 priv fn write_freelist(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
@@ -752,7 +952,7 @@ pub fn Store.rollback(mut s: Store) {
 }
 
 /// Commit any pending changes, then close the file.
-pub fn Store.close(move s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+pub fn Store.close(move s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
     try { s.commit()? } catch {
         e => {
             let fd = std.os.from_raw(s.raw)

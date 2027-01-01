@@ -12,7 +12,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/util.c` (`sqlite3PutVarint`, `sqlite3GetVarint`) | `src/varint.blood` | 1–9 byte varints; the 9-byte form for values ≥ 2^56 where the last byte carries 8 bits |
 | `src/vdbe.c` (OP_MakeRecord), `src/vdbemem.c` | `src/record.blood` | Record codec. **Modern serial types** (3.45+): `2N+12` = N-byte BLOB, `2N+13` = N-byte TEXT (not the historic `13+N`); 0=NULL, 1–6 = 1–8-byte BE two's-complement ints, 7 = BE f64, 8/9 = ints 0/1, 10 = nochange-NULL |
 | `src/btreeInt.h` (page layout), `src/btree.c` (`fillInCell`, `btreeParseCell*`) | `src/btree.blood` (page helpers) | File header (100 B, page 1), page headers, cell pointer arrays |
-| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit writes dirty pages + header + one `fdatasync` (best-effort durability, no journal) |
+| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit runs SQLite's delete-mode journal sequence — journal (originals, `fdatasync`) → dirty pages + header (`fdatasync`) → unlink; hot journals replay on open (cross-compatible with CPython sqlite3, both directions) |
 | `src/btree.c` (`balance`, `sqlite3BtreeInsert`, `btreeMoveto`) | `src/btree.blood` | Table (intkey) btrees: leaf cells `[payloadSizeVarint][rowidVarint][record]`; interior cells `[4B child][varint key]` where key = **bound on the max rowid of the subtree**; descent = first cell with `key >= target`, else rightmost pointer. Index btrees and the index invariants X1–X5: see "B-tree design" and "Index b-trees" below. |
 | `src/build.c` (schema), `sqlite_master` | `src/schema.blood` | `sqlite_master(type,name,tbl_name,rootpage,sql)`, rowid 1..n; schema cookie at file-header offset 40 |
 | `src/vdbe.c` (`applyAffinity`), `src/build.c` (`sqlite3AffinityType`) | `src/value.blood` | Affinity from declared type (INT→INTEGER; CHAR/CLOB/TEXT→TEXT; REAL/FLOA/DOUB→REAL; BLOB or none→BLOB/no-affinity; else NUMERIC); INTEGER/REAL/NUMERIC convert lossless real→int and numeric-looking text; TEXT affinity stringifies numbers |
@@ -234,12 +234,10 @@ multi-column, ASC/DESC, UNIQUE — see deviations), `INSERT`
 the SQLite file format, CLI one-shot + REPL.
 
 Not yet: `WITHOUT ROWID`, joins, aggregates, most functions, WAL mode,
-rollback journal (crash-consistency is best-effort: dirty pages are written
-and `fdatasync`ed at commit — committed data is on disk, but a crash
-mid-commit cannot roll forward or back like a journaled SQLite), `VACUUM`,
-`REINDEX`, auto-vacuum, `PRAGMA` statements (check sqlb files from python:
-`PRAGMA table_info` / `integrity_check`). These map 1:1 onto the SQLite
-modules above and are the natural next steps.
+`VACUUM`, `REINDEX`, auto-vacuum, `PRAGMA` statements (check sqlb files from
+python: `PRAGMA table_info` / `integrity_check`), journal modes
+(`TRUNCATE`/`PERSIST`) and `PRAGMA synchronous`. These map 1:1 onto the
+SQLite modules above and are the natural next steps.
 
 ### Deviations and limits (all fail cleanly, never misexecute)
 
@@ -343,14 +341,14 @@ open+query, with SQLite's durability modes measured separately. Results,
 the per-commit fsync matrix, the optimization history (what closed each
 gap) and the structural analysis of the remaining ones are in
 `bench/RESULTS.md`. Headlines: sqlb **beats** the SQLite C library through
-its Python client on **nine of eleven workloads** — per-statement-commit
-INSERT (0.24x — sqlb's single commit `fdatasync` versus SQLite's journal
-create/write/fsync/unlink dance), inserts with index maintenance (0.31x),
-DELETE-all (0.49x), UPDATE-all (0.74x), rowid point lookups (0.68x),
-indexed-column UPDATE (0.72x), bulk insert-in-transaction (0.76x), and full
-scans (0.87–0.88x — sqlb formats every output row; SQLite's fetchall does
-not). The write wins are the durability design paying off: SQLite's journal
-+ `synchronous=FULL` commit costs more than sqlb's entire run on those
-workloads. index-point (1.22x) is the last engine-level gap; index-range
-is at the per-process floor (engine work ~0.3 ms). sqlb's process starts in
-~0.5 ms versus 9–19 ms for a Python invocation.
+its Python client on **seven of eleven workloads** and matches two more —
+rowid point lookups (0.68x), per-statement-commit INSERT (0.74x — both
+engines journal every commit; sqlb's per-commit path is leaner), DELETE-all
+(0.82x), full scans (0.85–0.86x — sqlb formats every output row; SQLite's
+fetchall does not), indexed-column UPDATE (0.90x), inserts with index
+maintenance (0.95x); insert-txn (1.00x) and UPDATE-all (1.04x) are at
+parity now that the rollback journal gives both engines the same
+per-commit durability sequence. index-point (1.18x) is the last
+engine-level gap; index-range is at the per-process floor (engine work
+~0.3 ms). sqlb's process starts in ~0.5 ms versus 9–19 ms for a Python
+invocation.

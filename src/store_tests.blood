@@ -191,3 +191,167 @@ test "a WAL-mode file is refused" {
         assert !ok
     }
 }
+test "the rollback journal: lifecycle and hot-journal replay" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "jr.db")
+        let jpath = "${path}-journal"
+        let pgsz = 4096
+        let s = sqlb.store.Store.open(path)?
+        sqlb.store.Store.alloc_page(mut s)
+        let page = sqlb.store.Store.read_page(mut s, 1)?
+        page[100] = 0x42
+        sqlb.store.Store.write_page(mut s, 1, move page)?
+        sqlb.store.Store.commit(mut s)?
+        // A clean commit leaves no journal behind.
+        assert !std.sys.Fs.exists(jpath)?
+        // Capture the committed page-1 as the journal's "original".
+        let s1 = sqlb.store.Store.read_page(mut s, 1)?
+        // A second commit moves the file on (marker 0x99).
+        let page2 = sqlb.store.Store.read_page(mut s, 1)?
+        page2[100] = 0x99
+        sqlb.store.Store.write_page(mut s, 1, move page2)?
+        sqlb.store.Store.commit(mut s)?
+        let p_now = sqlb.store.Store.read_page(mut s, 1)?
+        assert p_now[100] == 0x99
+        sqlb.store.Store.close(move s)?
+
+        // Hand-craft the journal a crashed commit would leave: the 0x42
+        // original of page 1, SQLite's header, per-record checksums.
+        let nonce: u64 = 0x12345678
+        let j = std.bytes.Bytes.new()
+        j.push_byte(0xd9)
+        j.push_byte(0xd5)
+        j.push_byte(0x05)
+        j.push_byte(0xf9)
+        j.push_byte(0x20)
+        j.push_byte(0xa1)
+        j.push_byte(0x63)
+        j.push_byte(0xd7)
+        j.push_byte(0xff)  // page count: -1 (all content to EOF)
+        j.push_byte(0xff)
+        j.push_byte(0xff)
+        j.push_byte(0xff)
+        j.push_byte(0x12)  // nonce, big-endian
+        j.push_byte(0x34)
+        j.push_byte(0x56)
+        j.push_byte(0x78)
+        j.push_byte(0)     // initial size: 1 page
+        j.push_byte(0)
+        j.push_byte(0)
+        j.push_byte(1)
+        j.push_byte(0)     // sector size: 512
+        j.push_byte(0)
+        j.push_byte(2)
+        j.push_byte(0)
+        j.push_byte(0)     // page size: 4096
+        j.push_byte(0)
+        j.push_byte(16)
+        j.push_byte(0)
+        while j.len() < 512 {
+            j.push_byte(0)
+        }
+        j.push_byte(0)     // record: page 1 ...
+        j.push_byte(0)
+        j.push_byte(0)
+        j.push_byte(1)
+        let i: u64 = 0
+        while i < pgsz {
+            j.push_byte(s1[i])
+            i += 1
+        }
+        let c = nonce
+        let k: u64 = 0
+        while k < (pgsz - 200) / 200 + 1 {
+            c = (c + s1[pgsz - 200 - k * 200].to_u64()) & 0xffffffff
+            k += 1
+        }
+        j.push_byte(((c >> 24) & 0xff).to_u8())
+        j.push_byte(((c >> 16) & 0xff).to_u8())
+        j.push_byte(((c >> 8) & 0xff).to_u8())
+        j.push_byte((c & 0xff).to_u8())
+        std.sys.Fs.write(jpath, j.into_vec())?
+
+        // Reopen: the hot journal replays — page 1 is back to 0x42, and the
+        // journal is consumed.
+        let s2 = sqlb.store.Store.open(path)?
+        let p3 = sqlb.store.Store.read_page(mut s2, 1)?
+        assert p3[100] == 0x42
+        assert !std.sys.Fs.exists(jpath)?
+
+        // A rolled-back transaction never creates a journal at all.
+        sqlb.store.Store.begin(mut s2)
+        let page3 = sqlb.store.Store.read_page(mut s2, 1)?
+        page3[100] = 0x77
+        sqlb.store.Store.write_page(mut s2, 1, move page3)?
+        sqlb.store.Store.rollback(mut s2)
+        assert !std.sys.Fs.exists(jpath)?
+        let p4 = sqlb.store.Store.read_page(mut s2, 1)?
+        assert p4[100] == 0x42
+
+        // Python-style journal: the magic zeros python leaves when it
+        // crashed before finalizing its header — sqlb replays those too.
+        sqlb.store.Store.close(move s2)?
+        let s3 = sqlb.store.Store.open(path)?
+        let page4 = sqlb.store.Store.read_page(mut s3, 1)?
+        page4[100] = 0x99
+        sqlb.store.Store.write_page(mut s3, 1, move page4)?
+        sqlb.store.Store.commit(mut s3)?
+        sqlb.store.Store.close(move s3)?
+        let j2 = std.bytes.Bytes.new()
+        let zi: u64 = 0
+        while zi < 8 {
+            j2.push_byte(0)
+            zi += 1
+        }
+        j2.push_byte(0xff)
+        j2.push_byte(0xff)
+        j2.push_byte(0xff)
+        j2.push_byte(0xff)
+        j2.push_byte(0x12)
+        j2.push_byte(0x34)
+        j2.push_byte(0x56)
+        j2.push_byte(0x78)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(1)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(2)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(16)
+        j2.push_byte(0)
+        while j2.len() < 512 {
+            j2.push_byte(0)
+        }
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(0)
+        j2.push_byte(1)
+        let i2: u64 = 0
+        while i2 < pgsz {
+            j2.push_byte(s1[i2])
+            i2 += 1
+        }
+        let c2 = nonce
+        let k2: u64 = 0
+        while k2 < (pgsz - 200) / 200 + 1 {
+            c2 = (c2 + s1[pgsz - 200 - k2 * 200].to_u64()) & 0xffffffff
+            k2 += 1
+        }
+        j2.push_byte(((c2 >> 24) & 0xff).to_u8())
+        j2.push_byte(((c2 >> 16) & 0xff).to_u8())
+        j2.push_byte(((c2 >> 8) & 0xff).to_u8())
+        j2.push_byte((c2 & 0xff).to_u8())
+        std.sys.Fs.write(jpath, j2.into_vec())?
+        let s4 = sqlb.store.Store.open(path)?
+        let p5 = sqlb.store.Store.read_page(mut s4, 1)?
+        assert p5[100] == 0x42
+        assert !std.sys.Fs.exists(jpath)?
+        sqlb.store.Store.close(move s4)?
+    }
+}

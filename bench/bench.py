@@ -11,8 +11,8 @@ Workloads:
   insert-txn        N INSERTs in one transaction (bulk write path)
   insert-autocommit N INSERTs, each its own commit (commit path; SQLite
                     measured with default durability and with the journal
-                    off; sqlb writes dirty pages + fdatasync per commit,
-                    no rollback journal)
+                    off; sqlb journals + fdatasyncs per commit, same
+                    delete-mode sequence as SQLite)
   scan              SELECT * over the whole table (sqlb also formats every
                     row — the shell's list mode — into its output buffer)
   scan-sorted       SELECT * ORDER BY id (sqlb skips the sort — rowid-alias

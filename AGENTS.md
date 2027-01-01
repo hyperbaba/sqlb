@@ -25,5 +25,10 @@ sqlb project notes:
   wraps the closure's return in another Option (return a tuple to avoid the
   double wrap); `CStr` returns are frame-arena-backed and only a narrow checker
   shape passes, so strings go OUT through caller `mut [u8]` buffers instead.
+- Crash recovery: `./scripts/test-crash.sh` runs tests/crash_battery.py
+  (kill -9 sqlb mid-run → CPython sqlite3 must recover) and
+  tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover).
+  The rollback journal is SQLite delete-mode format, cross-compatible both
+  directions; recovery happens in `Store.open` before the header is read.
 - Machine noise is large (load swings absolute times 2-6x); trust ratios and
   best-of-N, and measure with python subprocess timing rather than shell `date`.

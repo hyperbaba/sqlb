@@ -92,7 +92,7 @@ priv fn open_db(path: str) -> Option<sqlb.db.Db> needs { std.sys.Fs, std.os.Libc
 /// Run one script text: execute it, print the results, and report success
 /// as 0 or failure as 1 (the error itself is already printed). Used by
 /// both the one-shot path and the REPL's per-statement runs.
-priv fn run_catched(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> u64 needs { std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
+priv fn run_catched(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
     let failed = false
     let results = db.run_script(text) catch {
         sqlb.exec.ExecError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
