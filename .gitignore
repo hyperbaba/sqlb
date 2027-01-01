@@ -8,3 +8,5 @@
 *.obj
 /sqlb
 /bench/work/
+/sqlb
+/sqlb.*

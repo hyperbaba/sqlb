@@ -980,17 +980,148 @@ pub fn delete(mut store: sqlb.store.Store, root: u64, rowid: i64) -> bool needs 
 ///
 /// Returns the ops that no leaf consumed (all of them, if the table was
 /// untouched by the batch).
+/// Rewrite every row of a table b-tree in ONE fused walk: field `set_col`
+/// becomes `newval` (the rowid-alias field stays NULL, short records pad to
+/// `ncol`), every record re-encodes, every leaf rebuilds. The tree shape
+/// never changes (no insert, delete or rowid move), so there is no
+/// rebalancing and no ragged-depth handling — and no scan materialization
+/// or ops batch between the read and the write. Returns the row count.
+pub fn bulk_replace_field(mut store: sqlb.store.Store, root: u64, set_col: u64, newval: sqlb.value.Value, alias: i64, ncol: u64) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let (count, repairs) = bulk_walk(mut store, root, set_col, newval, alias, ncol, [])?
+    // Repair pass: leaves whose rewritten records grew past the page's free
+    // space were emptied; their rows go back through the ordinary insert
+    // path (the fused walk cannot split mid-walk). Rare.
+    let ri: u64 = 0
+    while ri < repairs.len() {
+        let pi: u64 = 0
+        while pi < repairs[ri].1.len() {
+            let pr = repairs[ri].1[pi].clone()
+            let _ = insert(mut store, root, pr.0, pr.1)?
+            pi += 1
+        }
+        ri += 1
+    }
+    return count
+}
+
+priv fn bulk_walk(mut store: sqlb.store.Store, pgno: u64, set_col: u64, newval: sqlb.value.Value, alias: i64, ncol: u64, move repairs: Vec<(u64, Vec<(i64, Vec<u8>)>)>) -> (u64, Vec<(u64, Vec<(i64, Vec<u8>)>)>) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    if page[hoff] == FLAG_LEAF {
+        if n == 0 {
+            // Defensive: an untouched empty leaf has nothing to rewrite.
+            return (0, repairs)
+        }
+        let new_cells: Vec<Vec<u8>> = []
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            let rec = read_cell_record(mut store, page.view_of(), off, c)?
+            let fields = sqlb.record.decode(rec.view_of())?
+            let rec_vals: Vec<sqlb.value.Value> = []
+            let fi: u64 = 0
+            while fi < ncol {
+                if fi == set_col {
+                    rec_vals.push(newval.clone())
+                } else if fi.to_i64() == alias {
+                    rec_vals.push(.Null)
+                } else if fi < fields.len() {
+                    rec_vals.push(fields[fi].clone())
+                } else {
+                    rec_vals.push(.Null)
+                }
+                fi += 1
+            }
+            let new_rec = sqlb.record.encode(rec_vals.view_of())
+            let cell = build_cell(mut store, c.rowid, new_rec, ps, maxl, minl)?
+            new_cells.push(cell)
+            i += 1
+        }
+        // Rewritten records can GROW past the page's free space (a wider
+        // value encodes longer). Empty the leaf and hand its rows to the
+        // repair pass — the fused walk cannot split mid-walk.
+        let ctot: u64 = 0
+        let ci: u64 = 0
+        while ci < new_cells.len() {
+            ctot += new_cells[ci].len()
+            ci += 1
+        }
+        if (ps - ctot) < (hoff + 8) + new_cells.len() * 2 {
+            let pairs: Vec<(i64, Vec<u8>)> = []
+            let nc: u64 = 0
+            while nc < new_cells.len() {
+                let cb = new_cells[nc].view_of()
+                let c2 = parse_leaf_cell(cb, 0, ps, maxl, minl)?
+                let rec = read_cell_record(mut store, cb, 0, c2)?
+                if c2.ovfl != 0 {
+                    free_overflow(mut store, c2.ovfl)?
+                }
+                pairs.push((c2.rowid, rec))
+                nc += 1
+            }
+            make_empty_leaf(mut store, pgno)?
+            repairs.push((pgno, pairs))
+            return (n, repairs)
+        }
+        layout_page(mut store, pgno, new_cells.view_of(), false, 0)?
+        return (n, repairs)
+    }
+    if page[hoff] != FLAG_INTERIOR {
+        fail BTreeError.Corrupted { what: "bad page flags in bulk rewrite" }
+    }
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+        let (t2, r2) = bulk_walk(mut store, c.child, set_col, newval, alias, ncol, move repairs)?
+        repairs = r2
+        total += t2
+        i += 1
+    }
+    let rc = read_right(page, hoff)
+    if rc != 0 {
+        let (t2, r2) = bulk_walk(mut store, rc, set_col, newval, alias, ncol, move repairs)?
+        repairs = r2
+        total += t2
+    }
+    return (total, repairs)
+}
+
 pub fn apply_ops(mut store: sqlb.store.Store, root: u64, move ops: Vec<(i64, Option<Vec<u8>>)>) -> Vec<(i64, Option<Vec<u8>>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
     // The ops are walked with an index cursor over a borrowed slice: the old
     // design returned ops.slice(mi, ..) (an owned deep copy of the remaining
     // ops) from every leaf, which is O(ops x leaves) — quadratic — and the
     // remainder was discarded by every caller anyway.
-    let (end, _, ragged) = apply_walk(mut store, root, true, ops.view_of(), 0)?
+    let (end, _, ragged, repairs) = apply_walk(mut store, root, true, ops.view_of(), 0, [])?
     if ragged {
         // A promote/bypass spliced a shallower subtree next to deeper
         // siblings: rebuild the tree in place so every leaf sits at one
         // depth.
         rebuild_tree(mut store, root)?
+    }
+    // Repair pass: a leaf whose replacement records GREW past the page's
+    // free space was emptied instead of laid out (a mid-walk split would
+    // need parent cell lists the ancestors do not have yet). Its rows go
+    // back through the ordinary insert path, which splits and re-parents
+    // correctly. Rare: replacement records are usually the same size or
+    // smaller.
+    let ri: u64 = 0
+    while ri < repairs.len() {
+        let pi: u64 = 0
+        while pi < repairs[ri].1.len() {
+            let pr = repairs[ri].1[pi].clone()
+            let _ = insert(mut store, root, pr.0, pr.1)?
+            pi += 1
+        }
+        ri += 1
     }
     return ops.slice(end, ops.len())
 }
@@ -1001,7 +1132,7 @@ pub fn apply_ops(mut store: sqlb.store.Store, root: u64, move ops: Vec<(i64, Opt
 /// and rc is its rightmost child (0 = none) — the caller frees it (rc == 0),
 /// folds it into its rightmost slot (rightmost edge, rc == 0), promotes rc
 /// into the caller's slot (rc != 0), or resolves the root itself.
-priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [(i64, Option<Vec<u8>>)], start: u64) -> (u64, Option<u64>, bool) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [(i64, Option<Vec<u8>>)], start: u64, move repairs: Vec<(u64, Vec<(i64, Vec<u8>)>)>) -> (u64, Option<u64>, bool, Vec<(u64, Vec<(i64, Vec<u8>)>)>) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
     let ps = sqlb.store.Store.page_size(store)
     let maxl = sqlb.store.Store.max_local(store)
     let minl = sqlb.store.Store.min_local(store)
@@ -1013,7 +1144,7 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
         if n == 0 {
             // I3 says non-root pages have cells; be defensive and leave an
             // untouched empty page alone.
-            return (start, Option.None, false)
+            return (start, Option.None, false, repairs)
         }
         // Merge the sorted ops against this leaf's sorted rowids.
         let rids: Vec<i64> = []
@@ -1053,7 +1184,7 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
             }
         }
         if hit_j.len() == 0 {
-            return (mi, Option.None, false)
+            return (mi, Option.None, false, repairs)
         }
         // Rebuild the leaf: kept cells copied, matched cells deleted or
         // replaced (overflow chains freed first).
@@ -1101,12 +1232,77 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
             if is_root {
                 // An empty root leaf is the empty table (moveToRoot: SQLITE_EMPTY).
                 make_empty_leaf(mut store, pgno)?
-                return (mi, Option.None, false)
+                return (mi, Option.None, false, repairs)
             }
-            return (mi, Option.Some(0), false)
+            return (mi, Option.Some(0), false, repairs)
+        }
+        // Replacement cells can GROW (a wider value encodes longer); a leaf
+        // that was near-full cannot absorb the growth, and layout_page
+        // would fail outright. Empty the leaf and hand its rows to the
+        // repair pass instead (the insert path splits and re-parents).
+        let ctot: u64 = 0
+        let ci: u64 = 0
+        while ci < new_cells.len() {
+            ctot += new_cells[ci].len()
+            ci += 1
+        }
+        if (ps - ctot) < (hoff + 8) + new_cells.len() * 2 {
+            // Free the kept cells' overflow chains (the replaced cells'
+            // were freed during the rebuild; the fresh cells' chains are
+            // freed with them below — the re-inserts re-encode).
+            let hj: u64 = 0
+            while hj < n {
+                let is_hit = false
+                let hm: u64 = 0
+                while hm < hit_j.len() {
+                    if hit_j[hm] == hj {
+                        is_hit = true
+                    }
+                    hm += 1
+                }
+                if !is_hit && ovfls[hj] != 0 {
+                    free_overflow(mut store, ovfls[hj])?
+                }
+                hj += 1
+            }
+            let pairs: Vec<(i64, Vec<u8>)> = []
+            let pj: u64 = 0
+            while pj < n {
+                let hmi: u64 = 0
+                let is_hit = false
+                while hmi < hit_j.len() {
+                    if hit_j[hmi] == pj {
+                        is_hit = true
+                    }
+                    hmi += 1
+                }
+                if is_hit {
+                    let rep = hit_rec[hmi - 1].clone()
+                    if rep is .Some(rec) {
+                        pairs.push((rids[pj], rec))
+                    }
+                } else {
+                    let off = read_ptr(page, hoff, false, pj)
+                    let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+                    let rec = read_cell_record(mut store, page.view_of(), off, c)?
+                    pairs.push((rids[pj], rec))
+                }
+                pj += 1
+            }
+            let nc: u64 = 0
+            while nc < new_cells.len() {
+                let c2 = parse_leaf_cell(new_cells[nc].view_of(), 0, ps, maxl, minl)?
+                if c2.ovfl != 0 {
+                    free_overflow(mut store, c2.ovfl)?
+                }
+                nc += 1
+            }
+            make_empty_leaf(mut store, pgno)?
+            repairs.push((pgno, pairs))
+            return (mi, Option.None, false, repairs)
         }
         layout_page(mut store, pgno, new_cells.view_of(), false, 0)?
-        return (mi, Option.None, false)
+        return (mi, Option.None, false, repairs)
     }
     if page[hoff] != FLAG_INTERIOR {
         fail BTreeError.Corrupted { what: "bad page flags" }
@@ -1139,7 +1335,8 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
             i += 1
             continue
         }
-        let (cur2, status, ragged_c) = apply_walk(mut store, c.child, false, ops, cur)?
+        let (cur2, status, ragged_c, repairs2) = apply_walk(mut store, c.child, false, ops, cur, move repairs)?
+        repairs = repairs2
         cur = cur2
         if ragged_c {
             ragged = true
@@ -1174,7 +1371,8 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
         i += 1
     }
     if cur < ops.len() && my_rc != 0 {
-        let (cur2, status, ragged_c) = apply_walk(mut store, my_rc, false, ops, cur)?
+        let (cur2, status, ragged_c, repairs2) = apply_walk(mut store, my_rc, false, ops, cur, move repairs)?
+        repairs = repairs2
         cur = cur2
         if ragged_c {
             ragged = true
@@ -1206,7 +1404,7 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
         }
     }
     if !changed {
-        return (cur, Option.None, ragged)
+        return (cur, Option.None, ragged, repairs)
     }
     if new_cells.len() == 0 {
         // Record the zero-cell interior state (the page-1 return keeps it;
@@ -1220,16 +1418,16 @@ priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [
                 make_empty_leaf(mut store, pgno)?
             } else if pgno == 1 {
                 // A zero-cell interior root is legal only on page 1.
-                return (cur, Option.None, ragged)
+                return (cur, Option.None, ragged, repairs)
             } else {
                 absorb_root(mut store, pgno, my_rc)?
             }
-            return (cur, Option.None, ragged)
+            return (cur, Option.None, ragged, repairs)
         }
-        return (cur, Option.Some(my_rc), ragged)
+        return (cur, Option.Some(my_rc), ragged, repairs)
     }
     layout_page(mut store, pgno, new_cells.view_of(), true, my_rc)?
-    return (cur, Option.None, ragged)
+    return (cur, Option.None, ragged, repairs)
 }
 
 /// Turn page `pgno` into an empty leaf.

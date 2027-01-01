@@ -131,6 +131,71 @@ test "update changes matched rows only" {
     }
 }
 
+test "update growth: wider replacement records overflow the leaf repair" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e4g.db")
+        let db = sqlb.db.Db.open(path)?
+        // Two tables, same shape: one indexed (fused rewrite + index
+        // rebuild), one bare (fused rewrite + leaf repair).
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")?
+        db.run("CREATE INDEX ix ON t(n)")?
+        db.run("CREATE TABLE u(id INTEGER PRIMARY KEY, n INTEGER)")?
+        // Values 0..99 encode as 3-5 byte records; ~1000 of them fill
+        // leaves to within a few bytes, so replacing them with 7 (a 4-byte
+        // record) grows some cells past the free space: the near-full leaf
+        // cannot absorb the growth and the rewrite must fall back to
+        // empty-and-reinsert instead of failing overfull.
+        db.run("BEGIN")?
+        let i: i64 = 1
+        while i <= 1000 {
+            let v: i64 = i % 100
+            let stmt = "INSERT INTO t VALUES (${i}, ${v})"
+            db.run(stmt)?
+            let stmt2 = "INSERT INTO u VALUES (${i}, ${v})"
+            db.run(stmt2)?
+            i += 1
+        }
+        db.run("COMMIT")?
+        let r = db.run("UPDATE t SET n = 7")?
+        assert r is sqlb.exec.StmtResult.Changes(1000)
+        let r2 = db.run("UPDATE u SET n = 7")?
+        assert r2 is sqlb.exec.StmtResult.Changes(1000)
+        // Every row came back — table u has no index, so this is the full
+        // scan-and-filter path over the repaired leaves...
+        let r3 = db.run("SELECT id FROM u WHERE n = 7")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1000
+        } else {
+            assert false
+        }
+        // ...and table t comes back through the rebuilt index (narrowing).
+        let r4 = db.run("SELECT id FROM t WHERE n = 7 ORDER BY id")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 1000
+            assert rows4[0][0] is sqlb.value.Value.Int(1)
+            assert rows4[999][0] is sqlb.value.Value.Int(1000)
+        } else {
+            assert false
+        }
+        // Spot values.
+        let r5 = db.run("SELECT n FROM t WHERE id = 250")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5[0][0] is sqlb.value.Value.Int(7)
+        } else {
+            assert false
+        }
+        let r6 = db.run("SELECT n FROM u WHERE id = 499")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6[0][0] is sqlb.value.Value.Int(7)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
 test "delete removes matched rows and re-counts" {
     provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
         let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?

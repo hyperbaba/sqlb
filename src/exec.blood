@@ -745,8 +745,6 @@ priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sq
         set_expr.push(pair.1.clone())
     }
     let alias = tbl.rowid_alias
-    let rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
-    let row_total = rows.len()
     // Decide up front whether to rebuild the indexes from the updated table
     // instead of maintaining them row by row. A WHERE-less UPDATE that writes
     // an indexed column of a set of non-unique indexes touches (nearly) every
@@ -757,9 +755,9 @@ priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sq
     // old key fails, matching SQLite) survive; an expression index is inert
     // and never rebuilt.
     let rebuild_early = false
+    let set_hits_ix = false
     if upd.where is .None {
         let all_nonuniq = true
-        let set_hits_ix = false
         let ti: u64 = 0
         while ti < tixs.len() {
             let t = tixs[ti].clone()
@@ -787,6 +785,45 @@ priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sq
         rebuild_early = all_nonuniq && set_hits_ix
     }
     let changes: u64 = 0
+    // Row materialization is only needed when something reads the row: a
+    // WHERE filter, or a SET expression that is not a plain literal. A
+    // WHERE-less UPDATE of literals (the bulk case) skips the per-row
+    // Vec<Value> build entirely.
+    let lit_only = true
+    let se: u64 = 0
+    while se < set_expr.len() {
+        let e = set_expr[se].clone()
+        if !(e is sqlb.parser.Expr.Literal(_)) {
+            lit_only = false
+        }
+        se += 1
+    }
+    let no_row_needed = lit_only && upd.where is .None
+    // Fused bulk rewrite: a WHERE-less UPDATE of a single literal target
+    // that moves no rowid and needs no per-row index maintenance (no
+    // indexes at all, the rebuild path covers them, or the SET misses every
+    // indexed column) rewrites the whole table in one walk — no scan
+    // materialization, no ops batch, no second tree walk.
+    let fused = false
+    if upd.where is .None && lit_only && set_col.len() == 1 {
+        let no_move = alias < 0 || set_position(set_col.view_of(), alias.to_u64()) < 0
+        let ix_free = tixs.len() == 0 || rebuild_early || !set_hits_ix
+        fused = no_move && ix_free
+    }
+    let fused_val: sqlb.value.Value = .Null
+    if fused {
+        if set_expr[0] is sqlb.parser.Expr.Literal(lv) {
+            fused_val = sqlb.value.apply_affinity(lv.clone(), tbl.columns[set_col[0]].affinity)
+        }
+    }
+    let rows: Vec<(i64, Vec<u8>)> = []
+    if !fused {
+        rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+    }
+    let row_total = rows.len()
+    if fused {
+        changes = sqlb.btree.bulk_replace_field(mut store, tbl.rootpgno, set_col[0], fused_val, alias, tbl.columns.len())?
+    }
     // Batched ops, rowid-ascending (the scan order): in-place rewrites are
     // Some(rec), rowids vacated by a move are None. Moved rows insert after
     // the batch, in scan order (last writer wins a collision).
@@ -802,7 +839,10 @@ priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sq
     for row_pack in rows {
         let rowid = row_pack.0
         let fields = sqlb.record.decode(row_pack.1.view_of())?
-        let row = row_values(tbl, fields.view_of(), rowid)
+        let row: Vec<sqlb.value.Value> = []
+        if !no_row_needed {
+            row = row_values(tbl, fields.view_of(), rowid)
+        }
         let hit = true
         if upd.where is .Some(w) {
             hit = where_matches(w, tbl, row.view_of())?
