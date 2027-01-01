@@ -235,13 +235,7 @@ priv fn extract_leaf_cells(page: [u8], hoff: u64, page_size: u64, max_local: u64
         if i.to_i64() != skip {
             let off = read_ptr(page, hoff, false, i)
             let c = parse_leaf_cell(page, off, page_size, max_local, min_local)?
-            let chunk: Vec<u8> = Vec.filled(c.size, 0)
-            let j: u64 = 0
-            while j < c.size {
-                chunk[j] = page[off + j]
-                j += 1
-            }
-            out.push(chunk)
+            out.push(page[off..off + c.size].to_vec())
         }
         i += 1
     }
@@ -257,13 +251,7 @@ priv fn extract_int_cells(page: [u8], hoff: u64, skip: i64) -> Vec<Vec<u8>> need
         if i.to_i64() != skip {
             let off = read_ptr(page, hoff, true, i)
             let c = parse_int_cell(page, off)?
-            let chunk: Vec<u8> = Vec.filled(c.size, 0)
-            let j: u64 = 0
-            while j < c.size {
-                chunk[j] = page[off + j]
-                j += 1
-            }
-            out.push(chunk)
+            out.push(page[off..off + c.size].to_vec())
         }
         i += 1
     }
@@ -286,8 +274,7 @@ priv fn layout_page(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>], in
     let offsets: Vec<u64> = Vec.filled(n, 0)
     let i: u64 = 0
     while i < n {
-        let c = cells[i].clone()
-        cursor -= c.len()
+        cursor -= cells[i].len()
         offsets[i] = cursor
         i += 1
     }
@@ -302,11 +289,11 @@ priv fn layout_page(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>], in
     }
     let k: u64 = 0
     while k < n {
-        let c = cells[k].clone()
         let off = offsets[k]
         let j: u64 = 0
-        while j < c.len() {
-            page[off + j] = c[j]
+        let cl = cells[k].len()
+        while j < cl {
+            page[off + j] = cells[k][j]
             j += 1
         }
         write_ptr(mut page, hoff, interior, k, off)
@@ -644,7 +631,7 @@ pub fn insert(mut store: sqlb.store.Store, root: u64, rowid: i64, rec: Vec<u8>) 
             free_overflow(mut store, old_ovfl)?
         }
         let ex = extract_leaf_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
-        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+        cells = insert_cell_at(ex, loc.idx, cell)
     } else {
         // Does the cell fit in the leaf's free space?
         let content = read_content(loc.page, hoff)
@@ -668,7 +655,7 @@ pub fn insert(mut store: sqlb.store.Store, root: u64, rowid: i64, rec: Vec<u8>) 
             return root
         }
         let ex = extract_leaf_cells(loc.page, hoff, ps, maxl, minl, -1)?
-        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+        cells = insert_cell_at(ex, loc.idx, cell)
     }
     let t = cells.len()
     let total: u64 = 0
@@ -1673,7 +1660,7 @@ priv fn push_separator(mut store: sqlb.store.Store, root: u64, path: [Step], lef
         // splitting page: that bound covers the whole splitting page's
         // subtree, and it keeps the cell order strictly increasing (the
         // following cell's key was already above it).
-        gcells = insert_cell_at(gcells.view_of(), edge.idx + 1, encode_int_cell(right_pg, edge.key))
+        gcells = insert_cell_at(gcells, edge.idx + 1, encode_int_cell(right_pg, edge.key))
     }
     // Does g fit the updated cell list?
     let gtotal: u64 = 0
@@ -2133,12 +2120,7 @@ priv fn parse_ix_int(page: [u8], off: u64, page_size: u64, max_local: u64, min_l
 /// `body` is where the local record bytes start (after the size varint, and
 /// after the 4B child pointer for interior cells).
 priv fn read_ix_record(mut store: sqlb.store.Store, page: [u8], body: u64, payload: u64, local_len: u64, ovfl: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, BTreeError } {
-    let rec: Vec<u8> = Vec.filled(local_len, 0)
-    let j: u64 = 0
-    while j < local_len {
-        rec[j] = page[body + j]
-        j += 1
-    }
+    let rec: Vec<u8> = page[body..body + local_len].to_vec()
     if ovfl != 0 {
         let rest = read_overflow(mut store, ovfl, payload - local_len)?
         let full: Vec<u8> = Vec.filled(payload, 0)
@@ -2220,8 +2202,7 @@ priv fn layout_page_ix(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>],
     let offsets: Vec<u64> = Vec.filled(n, 0)
     let i: u64 = 0
     while i < n {
-        let c = cells[i].clone()
-        cursor -= c.len()
+        cursor -= cells[i].len()
         offsets[i] = cursor
         i += 1
     }
@@ -2236,11 +2217,11 @@ priv fn layout_page_ix(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>],
     }
     let k: u64 = 0
     while k < n {
-        let c = cells[k].clone()
         let off = offsets[k]
         let j: u64 = 0
-        while j < c.len() {
-            page[off + j] = c[j]
+        let cl = cells[k].len()
+        while j < cl {
+            page[off + j] = cells[k][j]
             j += 1
         }
         write_ptr(mut page, hoff, interior, k, off)
@@ -2258,13 +2239,7 @@ priv fn extract_ix_cells(page: [u8], hoff: u64, page_size: u64, max_local: u64, 
         if i.to_i64() != skip {
             let off = read_ptr(page, hoff, false, i)
             let c = parse_ix_leaf(page, off, page_size, max_local, min_local)?
-            let chunk: Vec<u8> = Vec.filled(c.size, 0)
-            let j: u64 = 0
-            while j < c.size {
-                chunk[j] = page[off + j]
-                j += 1
-            }
-            out.push(chunk)
+            out.push(page[off..off + c.size].to_vec())
         }
         i += 1
     }
@@ -2280,13 +2255,7 @@ priv fn extract_ix_int_cells(page: [u8], hoff: u64, page_size: u64, max_local: u
         if i.to_i64() != skip {
             let off = read_ptr(page, hoff, true, i)
             let c = parse_ix_int(page, off, page_size, max_local, min_local)?
-            let chunk: Vec<u8> = Vec.filled(c.size, 0)
-            let j: u64 = 0
-            while j < c.size {
-                chunk[j] = page[off + j]
-                j += 1
-            }
-            out.push(chunk)
+            out.push(page[off..off + c.size].to_vec())
         }
         i += 1
     }
@@ -2664,7 +2633,7 @@ priv fn ix_insert_loc(mut store: sqlb.store.Store, root: u64, move loc: IXLoc, r
             free_overflow(mut store, old_ovfl)?
         }
         let ex = extract_ix_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
-        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+        cells = insert_cell_at(ex, loc.idx, cell)
     } else {
         // Does the cell fit in the leaf's free space?
         let content = read_content(loc.page, hoff)
@@ -2688,7 +2657,7 @@ priv fn ix_insert_loc(mut store: sqlb.store.Store, root: u64, move loc: IXLoc, r
             return Option.Some(loc.pgno)
         }
         let ex = extract_ix_cells(loc.page, hoff, ps, maxl, minl, -1)?
-        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+        cells = insert_cell_at(ex, loc.idx, cell)
     }
     let t = cells.len()
     let total: u64 = 0
@@ -2790,7 +2759,7 @@ priv fn push_ix_separator(mut store: sqlb.store.Store, root: u64, path: [Step], 
         }
         ex[edge.idx] = build_ix_int_cell(mut store, left, div_rec, ps, maxl, minl)?
         let rc_cell = build_ix_int_cell(mut store, right, old_key, ps, maxl, minl)?
-        cells = insert_cell_at(ex.view_of(), edge.idx + 1, rc_cell)
+        cells = insert_cell_at(ex, edge.idx + 1, rc_cell)
         rc_new = read_right(page, hoff)
     }
     let gbase = hoff + 12
@@ -3180,7 +3149,7 @@ priv fn cascade_empty(mut store: sqlb.store.Store, root: u64, path: [Step], x: u
         // holds a shallower subtree than g's other cell children: the tree
         // is no longer depth-uniform.
         let nb = build_ix_int_cell(mut store, rm_x, k_x, ps, maxl, minl)?
-        let cells2 = insert_cell_at(cells.view_of(), edge.idx, nb)
+        let cells2 = insert_cell_at(cells, edge.idx, nb)
         layout_page_ix(mut store, g, cells2.view_of(), true, rm_g)?
         return true
     }
