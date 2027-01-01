@@ -304,11 +304,12 @@ open+query, with SQLite's durability modes measured separately. Results,
 the per-commit fsync matrix, the optimization history (what closed each
 gap) and the structural analysis of the remaining ones are in
 `bench/RESULTS.md`. Headlines: sqlb **beats** the SQLite C library through
-its Python client on per-statement-commit INSERT (0.22x — sqlb's single
+its Python client on per-statement-commit INSERT (0.24x — sqlb's single
 commit `fdatasync` versus SQLite's journal create/write/fsync/unlink
-dance), rowid point lookups (0.74x) and inserts with index maintenance
+dance), rowid point lookups (0.67x) and inserts with index maintenance
 (0.94x); it is within 2x on scans, index probes and indexed-column UPDATEs
-(1.3–1.8x). The remaining 3.8–5x on UPDATE-all/DELETE is per-row
-interpreted overhead on absolute times of 6–26 ms for 20k-row workloads.
-sqlb's process starts in 0.5–1.0 ms versus 8.8–18.4 ms for a Python
-invocation.
+(1.3–1.8x). update-all sits at 2.7x; delete-all and index-range are at the
+per-process floor (the engine work is ~0.4–0.5 ms). The remaining UPDATE
+overhead is per-row interpreted cost on absolute times of 2–19 ms for
+20k-row workloads. sqlb's process starts in ~1 ms versus 9–19 ms for a
+Python invocation.

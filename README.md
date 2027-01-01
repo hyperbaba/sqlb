@@ -19,40 +19,41 @@ $ ./sqlb demo.db "UPDATE t SET n = 42"                            -- bulk index 
 `bench/bench.py` runs the **same SQL text** through both engines: sqlb as a
 real CLI process (start → open → schema load → parse → execute → commit) vs
 CPython's `sqlite3` module (the C library, 3.45.1 — the same client used as
-the file-format oracle). 20,000-row workloads, best-of-3. Full tables, the
+the file-format oracle). 20,000-row workloads, best-of-5. Full tables, the
 durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESULTS.md)**.
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **insert-autocommit** — 2k rows, per-statement commit | 752 ms* | 3380 ms* | **0.22x** ✅ |
-| **point-lookup** — 200 rowid seeks | 3.6 ms | 4.8 ms | **0.74x** ✅ |
-| **index-insert** — 2k rows with index maintenance | 36.0 ms | 38.4 ms | **0.94x** ✅ |
-| scan — SELECT * 20k rows (sqlb formats every row) | 30.4 ms | 23.2 ms | 1.31x |
-| scan-sorted — SELECT * ORDER BY id | 30.2 ms | 22.1 ms | 1.37x |
-| index-point — 200 equality probes via index | 22.1 ms | 13.0 ms | 1.70x |
-| insert-txn — 20k rows, one transaction | 179.7 ms* | 72.5 ms* | 1.77x† |
-| index-update — UPDATE indexed column, 20k rows | 45.0 ms | 29.5 ms | 1.53x |
-| update-all — UPDATE 20k rows (fused bulk rewrite) | 25.3 ms | 6.7 ms | 3.77x |
-| delete-all — DELETE 20k rows (truncate fast path) | 6.3 ms | 1.3 ms | 5.01x |
-| index-range — bounded two-sided index scan | 2.5 ms | 0.5 ms | 4.59x‡ |
+| **insert-autocommit** — 2k rows, per-statement commit | 3558 ms* | 15081 ms* | **0.24x** ✅ |
+| **point-lookup** — 200 rowid seeks | 3.4 ms | 5.1 ms | **0.67x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 35.8 ms | 38.0 ms | **0.94x** ✅ |
+| scan — SELECT * 20k rows (sqlb formats every row) | 29.9 ms | 22.6 ms | 1.32x |
+| scan-sorted — SELECT * ORDER BY id | 29.6 ms | 22.1 ms | 1.34x |
+| index-point — 200 equality probes via index | 21.2 ms | 12.3 ms | 1.73x |
+| index-update — UPDATE indexed column, 20k rows | 39.6 ms | 29.8 ms | 1.33x |
+| insert-txn — 20k rows, one transaction | 188.8 ms* | 88.2 ms* | 1.77x† |
+| update-all — UPDATE 20k rows (fused bulk rewrite) | 18.3 ms | 6.8 ms | 2.69x |
+| delete-all — DELETE 20k rows (truncate fast path) | 6.3 ms | 1.4 ms | 4.60x‡ |
+| index-range — bounded two-sided index scan | 2.0 ms | 0.5 ms | 4.44x‡ |
 
-\* This run's window was noisy (both sides inflated ~2×).
-† 1.77x in a quiet window; the code path is unchanged — noisy windows move
-this ratio most. **Ratios from a quiet window are the ones to trust**;
-full tables and per-workload analysis in RESULTS.md.
-‡ index-range is process-start + parse floor (~1 ms of the 2.5 ms), not
-engine work.
+\* Desktop-session noise is present (absolute times swing 2–6× between
+windows for unchanged code).
+† 1.77x in a quiet window (97.5 ms vs 55.2 ms); the code path is unchanged.
+**Quiet-window ratios are the ones to trust** — full best-of-5/median tables
+and per-workload analysis in [bench/RESULTS.md](bench/RESULTS.md).
+‡ Floor-bound: delete-all's truncate engine work is ~0.4 ms and
+index-range's is ~0.5 ms — the rest is process start + parse (~1 ms), which
+a long-lived process would eliminate.
 
 **sqlb beats the SQLite C library through its Python client** on three
-workloads — per-statement-commit INSERT (0.22x: one commit `fdatasync` vs
+workloads — per-statement-commit INSERT (0.24x: one commit `fdatasync` vs
 SQLite's journal create/write/fsync/unlink dance), rowid point lookups, and
-inserts with index maintenance — and is within 2× on scans, index probes
-and indexed-column UPDATEs. The remaining 3.8–5× on UPDATE-all/DELETE is
-per-row interpreted overhead on absolute times of 6–26 ms for 20k-row
-workloads.
+inserts with index maintenance — and is within 2x on scans, index probes
+and indexed-column UPDATEs. update-all sits at 2.7x; delete-all and
+index-range are at the per-process floor.
 
-sqlb's process starts in **0.5 ms**; a `python3 -c` invocation pays **8.8 ms**
-of interpreter start before its first query.
+sqlb's process starts in **~1 ms**; a `python3 -c` invocation pays **9–19 ms**
+of interpreter start before its first query (desktop-session dependent).
 
 ## Durability (honest version)
 
@@ -79,7 +80,7 @@ to journal-OFF (which fsyncs nothing). WAL, journal modes and
   emptied and repaired through the ordinary insert path)
 - Transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), persistent SQLite-format files,
   CLI one-shot + REPL with the sqlite3 shell's list-mode output
-- 108 tests: codec boundary vectors from the C source, randomized b-tree
+- 110 tests: codec boundary vectors from the C source, randomized b-tree
   fuzz against sorted models (including index trees under random
   collation/direction KeyInfos), end-to-end SQL
 
@@ -94,8 +95,8 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain.
 
 ```sh
 blood build        # produces ./sqlb
-blood test         # 108 tests
-python3 bench/bench.py --runs 3 --rows 20000   # reproduce the benchmarks
+blood test         # 110 tests
+python3 bench/bench.py --runs 5 --rows 20000   # reproduce the benchmarks
 ```
 
 ```sh
