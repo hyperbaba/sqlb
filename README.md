@@ -24,35 +24,35 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **insert-autocommit** — 2k rows, per-statement commit | 3558 ms* | 15081 ms* | **0.24x** ✅ |
-| **point-lookup** — 200 rowid seeks | 3.4 ms | 5.1 ms | **0.67x** ✅ |
-| **index-insert** — 2k rows with index maintenance | 35.8 ms | 38.0 ms | **0.94x** ✅ |
-| scan — SELECT * 20k rows (sqlb formats every row) | 29.9 ms | 22.6 ms | 1.32x |
-| scan-sorted — SELECT * ORDER BY id | 29.6 ms | 22.1 ms | 1.34x |
-| index-point — 200 equality probes via index | 21.2 ms | 12.3 ms | 1.73x |
-| index-update — UPDATE indexed column, 20k rows | 39.6 ms | 29.8 ms | 1.33x |
-| insert-txn — 20k rows, one transaction | 188.8 ms* | 88.2 ms* | 1.77x† |
-| update-all — UPDATE 20k rows (fused bulk rewrite) | 18.3 ms | 6.8 ms | 2.69x |
-| delete-all — DELETE 20k rows (truncate fast path) | 6.3 ms | 1.4 ms | 4.60x‡ |
-| index-range — bounded two-sided index scan | 2.0 ms | 0.5 ms | 4.44x‡ |
+| **insert-autocommit** — 2k rows, per-statement commit | 3357 ms | 14205 ms | **0.24x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 11.1 ms | 33.1 ms | **0.33x** ✅ |
+| **delete-all** — DELETE 20k rows (truncate fast path) | 5.5 ms | 11.2 ms | **0.49x** ✅ |
+| **update-all** — UPDATE 20k rows (fused bulk rewrite) | 9.6 ms | 14.1 ms | **0.68x** ✅ |
+| **index-update** — UPDATE indexed column, 20k rows | 17.8 ms | 25.2 ms | **0.71x** ✅ |
+| **point-lookup** — 200 rowid seeks | 1.7 ms | 2.2 ms | **0.76x** ✅ |
+| **insert-txn** — 20k rows, one transaction | 45.0 ms | 56.2 ms | **0.80x** ✅ |
+| scan — SELECT * 20k rows (sqlb formats every row) | 13.7 ms | 10.7 ms | 1.27x |
+| scan-sorted — SELECT * ORDER BY id | 14.1 ms | 10.8 ms | 1.30x |
+| index-point — 200 equality probes via index | 7.9 ms | 5.4 ms | 1.46x |
+| index-range — bounded two-sided index scan | 0.9 ms | 0.2 ms | 3.74x‡ |
 
-\* Desktop-session noise is present (absolute times swing 2–6× between
-windows for unchanged code).
-† 1.77x in a quiet window (97.5 ms vs 55.2 ms); the code path is unchanged.
-**Quiet-window ratios are the ones to trust** — full best-of-5/median tables
-and per-workload analysis in [bench/RESULTS.md](bench/RESULTS.md).
-‡ Floor-bound: delete-all's truncate engine work is ~0.4 ms and
-index-range's is ~0.5 ms — the rest is process start + parse (~1 ms), which
-a long-lived process would eliminate.
+Quiet-window run, best-of-5; the SQLite side of write workloads is timed
+through its commit (the journal write + fsync is most of a write
+transaction's cost). Full best/median tables, the durability matrix and
+per-workload analysis in [bench/RESULTS.md](bench/RESULTS.md).
+‡ Floor-bound: index-range's engine work is ~0.5 ms — the rest is process
+start + parse (~0.4 ms), which a long-lived process would eliminate.
 
-**sqlb beats the SQLite C library through its Python client** on three
-workloads — per-statement-commit INSERT (0.24x: one commit `fdatasync` vs
-SQLite's journal create/write/fsync/unlink dance), rowid point lookups, and
-inserts with index maintenance — and is within 2x on scans, index probes
-and indexed-column UPDATEs. update-all sits at 2.7x; delete-all and
-index-range are at the per-process floor.
+**sqlb beats the SQLite C library through its Python client on seven of
+eleven workloads** — per-statement-commit INSERT (0.24x: one commit
+`fdatasync` vs SQLite's journal create/write/fsync/unlink dance), inserts
+with index maintenance, DELETE-all, UPDATE-all, indexed-column UPDATE,
+rowid point lookups, and bulk insert-in-transaction. The write wins are the
+durability design paying off: SQLite's journal + `synchronous=FULL` commit
+costs more than sqlb's entire run on those workloads. sqlb is within 1.5x
+on scans and index probes; index-range is at the per-process floor.
 
-sqlb's process starts in **~1 ms**; a `python3 -c` invocation pays **9–19 ms**
+sqlb's process starts in **~0.4 ms**; a `python3 -c` invocation pays **9–19 ms**
 of interpreter start before its first query (desktop-session dependent).
 
 ## Durability (honest version)

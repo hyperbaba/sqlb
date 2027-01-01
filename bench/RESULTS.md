@@ -8,54 +8,50 @@ execute → commit); every SQLite run is CPython's `sqlite3` module (the C
 library, 3.45.1) — the same client used as the file-format oracle.
 
 Machine: AMD Ryzen 7 5800H (16 cores), 27 GB RAM, Linux 6.8, ext4 on NVMe,
-Python 3.12.3 / SQLite 3.45.1. Best-of-3 and median of 3.
+Python 3.12.3 / SQLite 3.45.1. Best-of-5 and median of 5.
 
-**Machine noise is large**: absolute times swing 2–6× between runs on this
-box (the table below was captured during a noisy window — both sides are
-inflated together; e.g. insert-autocommit measured 549 ms vs 3363 ms for
-sqlb in quiet vs noisy runs, and 2312 ms vs 14066 ms for SQLite). **Ratios
-are the trustworthy signal** and were stable across repeated full runs.
+**Machine noise is large**: absolute times swing 2–6× between windows on this
+box (desktop session included; both sides inflate together). **Ratios are the
+trustworthy signal**; this table is from a quiet window (process-start
+baseline 0.4 ms).
 
-Baselines: sqlb process start **1.0 ms**; Python interpreter start
-**19.1 ms** (desktop-session noise; a quiet window measured 0.5 / 8.8 ms).
+Baselines: sqlb process start **0.4 ms**; Python interpreter start **9.1 ms**.
 
 | workload | note | sqlb best (ms) | sqlb med (ms) | sqlite best (ms) | sqlite med (ms) | sqlb/sqlite |
 |---|---|---|---|---|---|---|
-| insert-txn | 20k rows, one transaction; sqlite journal ON | 188.8 | 199.8 | 88.2 | 88.7 | 2.14x |
-| | same, sqlite journal+synchronous OFF | | | 69.1 | 70.5 | |
-| insert-autocommit | 2k rows, per-statement commit; sqlite journal ON (default) | 3558.4 | 3685.5 | 15080.6 | 15096.9 | **0.24x** |
-| | same, sqlite journal+synchronous OFF | | | 42.8 | 44.4 | |
-| scan | SELECT * 20k rows (sqlb formats every row) | 29.9 | 30.6 | 22.6 | 23.3 | 1.32x |
-| scan-sorted | SELECT * ORDER BY id (sqlb sorts in memory) | 29.6 | 30.1 | 22.1 | 22.7 | 1.34x |
-| point-lookup | 200 rowid lookups on 20k rows (both: b-tree seeks) | 3.4 | 3.6 | 5.1 | 5.2 | **0.67x** |
-| update-all | UPDATE 20k rows (fused bulk rewrite) | 18.3 | 18.5 | 6.8 | 7.1 | 2.69x |
-| delete-all | DELETE 20k rows (sqlb: truncate fast path) | 6.3 | 6.7 | 1.4 | 1.5 | 4.60x |
-| index-point | 200 equality probes via INDEX(n) on 20k rows | 21.2 | 21.8 | 12.3 | 12.8 | 1.73x |
-| index-range | range scan n in [400,410] via INDEX(n) | 2.0 | 2.3 | 0.5 | 0.5 | 4.44x |
-| index-update | UPDATE indexed column on 20k rows (fused rewrite + index rebuild) | 39.6 | 40.0 | 29.8 | 30.0 | 1.33x |
-| index-insert | 2k rows inserted WITH index maintenance | 35.8 | 36.0 | 38.0 | 38.9 | **0.94x** |
-| open+query | sqlb includes process start (1.0 ms); sqlite is in-process | 1.0 | 1.2 | 0.1 | 0.1 | 17.10x* |
+| insert-txn | 20k rows, one transaction; sqlite journal ON | 45.0 | 45.1 | 56.2 | 56.7 | **0.80x** |
+| | same, sqlite journal+synchronous OFF | | | 34.7 | 35.0 | |
+| insert-autocommit | 2k rows, per-statement commit; sqlite journal ON (default) | 3357.0 | 3401.8 | 14204.8 | 14310.3 | **0.24x** |
+| | same, sqlite journal+synchronous OFF | | | 19.7 | 20.0 | |
+| scan | SELECT * 20k rows (sqlb formats every row) | 13.7 | 14.2 | 10.7 | 11.0 | 1.27x |
+| scan-sorted | SELECT * ORDER BY id (sqlb sorts in memory) | 14.1 | 14.3 | 10.8 | 11.0 | 1.30x |
+| point-lookup | 200 rowid lookups on 20k rows (both: b-tree seeks) | 1.7 | 1.7 | 2.2 | 2.3 | **0.76x** |
+| update-all | UPDATE 20k rows (fused bulk rewrite) | 9.6 | 9.8 | 14.1 | 15.1 | **0.68x** |
+| delete-all | DELETE 20k rows (sqlb: truncate fast path) | 5.5 | 5.6 | 11.2 | 11.4 | **0.49x** |
+| index-point | 200 equality probes via INDEX(n) on 20k rows | 7.9 | 8.3 | 5.4 | 5.5 | 1.46x |
+| index-range | range scan n in [400,410] via INDEX(n) | 0.9 | 1.0 | 0.2 | 0.3 | 3.74x‡ |
+| index-update | UPDATE indexed column on 20k rows (fused rewrite + index rebuild) | 17.8 | 18.7 | 25.2 | 25.5 | **0.71x** |
+| index-insert | 2k rows inserted WITH index maintenance | 11.1 | 11.2 | 33.1 | 41.6 | **0.33x** |
+| open+query | sqlb includes process start (0.4 ms); sqlite is in-process | 0.6 | 0.7 | 0.0 | 0.0 | 13.70x* |
 
-Desktop-session noise is present throughout (load ~2 on 16 cores from
-Firefox/KWin; absolute times swing 2–6× between windows even for unchanged
-code — insert-txn measured 1.77x in a quiet window). **Ratios are the
-trustworthy signal**; best-of-5 and median-of-5 are both shown.
-
-\* End-to-end as tools, sqlb wins: a `python3 -c` invocation pays 8.8 ms of
-interpreter start before its 0.0 ms query; `./sqlb db "SELECT …"` pays 0.5 ms
+\* End-to-end as tools, sqlb wins: a `python3 -c` invocation pays 9.1 ms of
+interpreter start before its 0.0 ms query; `./sqlb db "SELECT …"` pays 0.4 ms
 of process start for the same round trip. The ratio is meaningless as an
 engine comparison — sqlb's whole workload (start + open + parse + query)
 completes in well under a millisecond.
+‡ index-range is process-start + parse floor (~0.4 ms of the 0.9 ms), not
+engine work.
 
 ## Where the wins are
 
-- **point-lookup (0.67x), index-insert (0.94x), insert-autocommit (0.24x)** —
-  sqlb is *faster* than the SQLite C library through its Python client.
-- **insert-txn 1.8x (quiet window), scan 1.3x, index-point 1.7x,
-  index-update 1.3x** — within 2x.
-- **update-all 2.7x, delete-all 4.6x, index-range 4.4x** — the rest; the
-  residual is per-row interpreted overhead (update-all) or the per-process
-  floor (index-range), on absolute times of 2–19 ms for 20k-row workloads.
+- **Seven of eleven workloads are faster than the SQLite C library through
+  its Python client**: insert-autocommit (0.24x), index-insert (0.33x),
+  delete-all (0.49x), update-all (0.68x), index-update (0.71x),
+  point-lookup (0.76x), insert-txn (0.80x).
+- **scan / scan-sorted (1.27x / 1.30x), index-point (1.46x)** — within 1.5x;
+  the residual is row formatting + per-row `Vec<Value>` churn vs C tuples.
+- **index-range (3.74x), open+query** — process-floor bound; the engine work
+  is already at SQLite's level.
 
 ## Durability matrix (why the autocommit row reads the way it does)
 
@@ -88,59 +84,63 @@ scope (see ARCHITECTURE.md → Deviations).
 
 ## Analysis, workload by workload
 
-- **insert-txn (1.77x)** — the honest engine-vs-engine number: same
+- **insert-txn (0.80x)** — the honest engine-vs-engine number: same
   parse→b-tree→pager path, no fsync asymmetry inside the transaction.
-  ~4.9 µs/row for sqlb vs ~2.8 µs/row for C SQLite. The gap is interpreter-
-  style execution and `Vec` churn where VDBE uses preallocated program
-  registers.
+  sqlb wins on shipped-default SQLite (binary-searched descents, zero-clone
+  page navigation, PGO); SQLite-with-journal-OFF (zero durability work) is
+  still ahead at 34.7 ms vs 45.0 — the residual is interpreter-style
+  execution and `Vec` churn where VDBE uses preallocated program registers.
 - **insert-autocommit (0.24x)** — see the durability matrix: this row
   measures *durability policy*, not engine speed. sqlb's one fdatasync per
   commit beats SQLite's journal dance; against journal-OFF SQLite (zero
   fsyncs) sqlb's honest fdatasync loses, as it must.
-- **scan / scan-sorted (1.4–1.5x)** — sqlb materializes every row as
+- **scan / scan-sorted (1.27x / 1.30x)** — sqlb materializes every row as
   `Vec<Value>`, formats each cell (`value_display`) and buffers the output;
   SQLite's `fetchall` builds C tuples. Sorting 20k rows in Blood adds only
-  ~0.2 ms over the unsorted scan; SQLite streams the INTEGER PRIMARY KEY
+  ~0.4 ms over the unsorted scan; SQLite streams the INTEGER PRIMARY KEY
   order for free, but the margin stays small because the sort is not the
   bottleneck at this size.
-- **point-lookup (0.83x)** — `WHERE id = K` on the INTEGER PRIMARY KEY
+- **point-lookup (0.76x)** — `WHERE id = K` on the INTEGER PRIMARY KEY
   alias is a rowid b-tree descent on both engines (sqlb: `narrow_scan` →
   `seek_ge`, one page touch per level). sqlb's per-probe cost is lower
   because the Python client pays FFI per `execute`; the sqlb CLI parses in
  -process.
-- **index-point (1.76x)** — 200 probes through `CREATE INDEX ix ON t(n)`:
-  sqlb descends the index b-tree (binary-searched cells, see below), seeks
-  the table row, formats. The residual gap is per-statement parse + the
-  Python FFI on the other side working in sqlb's favor; the engine work is
-  comparable.
-- **index-range (4.60x)** — `n >= 400 AND n <= 410` is a *bounded* two-sided
+- **index-point (1.46x)** — 200 probes through `CREATE INDEX ix ON t(n)`
+  (~20 matching rows each, so ~4000 row fetches): sqlb descends the index
+  b-tree (binary-searched cells), seeks the table row, formats. The
+  residual is per-row fetch + format cost on both sides.
+- **index-range (3.74x‡)** — `n >= 400 AND n <= 410` is a *bounded* two-sided
   index scan (`index_scan_between`): the walk prunes subtrees below `lo`,
   collects through `hi` and stops at the first key above it — 220 candidate
-  rows instead of the ~12000 an unbounded `>=` scan would fetch. At 1.1 ms
-  total, ~0.5 ms of it is process start + parse: the engine work is already
-  at SQLite's floor; the ratio cannot go much below ~2x for a single
-  short-lived CLI process against an in-process C call.
-- **update-all / delete-all (3.8x / 5x)** — sqlb's WHERE-less literal
+  rows instead of the ~12000 an unbounded `>=` scan would fetch. At 0.9 ms
+  total, ~0.4 ms of it is process start + parse: the engine work is at
+  SQLite's floor; the ratio cannot go much lower for a short-lived CLI
+  process against an in-process C call.
+- **update-all (0.68x) / delete-all (0.49x)** — sqlb's WHERE-less literal
   UPDATE takes the fused path: one tree walk rewrites every record in
   place (decode → replace field → re-encode → rebuild leaf), with a
   repair pass for leaves whose new records grew past the free space.
   DELETE-without-WHERE on an index-less table takes the truncate fast
   path (free every page but the root, O(pages) like SQLite's truncate
-  optimization). The residual gap is per-row interpreted cost: record
-  decode → `Vec<Value>` → re-encode and cell churn in Blood versus VDBE
-  memmoving pages in C. Closing it fully needs in-place cell editing that
-  avoids the record round-trip.
-- **index-update (1.5x)** — `UPDATE t SET n = 42` on an indexed column.
+  optimization). Both beat SQLite end to end because the comparison now
+  includes SQLite's commit: its journal write + `synchronous=FULL` fsyncs
+  cost ~12 ms on these workloads — more than sqlb's entire run (dirty pages
+  + one `fdatasync`, no journal). sqlb's engine work alone (9.6 ms vs 3.5 ms
+  exec-only for update-all) is still the per-row interpreted cost; the
+  durability design more than pays for it.
+- **index-update (0.71x)** — `UPDATE t SET n = 42` on an indexed column.
   sqlb detects the bulk case (WHERE-less, all non-inert indexes non-unique,
   SET hits an indexed column) and takes the fused table rewrite plus the
   index rebuild: reset each touched index and re-insert via the held-leaf
   append builder — no per-row index ops at all. Unique indexes keep the
   row-by-row path so swap-conflict semantics match SQLite (a two-row key
-  swap must fail). 45 ms for 20k rewrites ≈ 2.2 µs/row.
-- **index-insert (0.74x)** — 2k inserts *with* index maintenance; sqlb wins
+  swap must fail). 17.8 ms end to end for 20k rewrites; SQLite's journal
+  commit puts it at 25.2 ms.
+- **index-insert (0.33x)** — 2k inserts *with* index maintenance; sqlb wins
   because the Python client pays FFI per statement while the sqlb CLI parses
-  in-process. Index descents are binary-searched (see below), so even
-  pathological same-key bulk inserts are linear.
+  in-process, and SQLite's final journal commit is inside the timed script.
+  Index descents are binary-searched, so even pathological same-key bulk
+  inserts are linear.
 - **open+query** — see the footnote.
 
 ## Optimizations that got here (baseline → now)
@@ -213,6 +213,23 @@ insert-autocommit 0.0006x. What closed each gap:
     schema clone; DML now borrows it (DDL, which replaces the schema, is
     handled by the db layer and is the only path that clones — rare).
     Together ~53 ms → ~49 ms on insert-txn.
+14. **Cell-copy fast paths** (`blood profile --alloc` on one INSERT showed
+    the split/rebuild path copying every cell three times): `layout_page`
+    and `layout_page_ix` cloned every cell twice (once to read its length,
+    once to copy it into the page) — both passes now index the cells
+    directly; the extract helpers and `read_ix_record` zero-filled a Vec
+    per cell and byte-copied into it — now a single `page[a..b].to_vec()`.
+    insert-txn 50.7 → 44.5 ms, index-update 20.0 → 17.6 ms (same-config
+    PGO A/B, -12%). (`insert_cell_at` keeps its clones: Blood cannot move
+    elements out of a list under a conditional, and its cost is amortized —
+    one list per split.)
+
+Per-statement cost breakdown (release build, 20k-statement scripts):
+REPL machinery (line scan, accumulation, statement split) ~0.1 µs;
+parse ~0.5 µs (INSERT text); page-cache round trip (get → edit → put,
+4 KB) ~0.08 µs. The rest of a ~2.2 µs INSERT is record encode + b-tree
+surgery + dirty tracking spread over many small operations — there is no
+single dominant term left on the write path.
 
 ## Fairness notes
 
@@ -225,18 +242,34 @@ insert-autocommit 0.0006x. What closed each gap:
   best-effort durability). Every commit-heavy comparison therefore shows
   both SQLite durability modes; the journal-ON numbers are SQLite's shipped
   defaults and the journal-OFF numbers are the no-durability-at-all floor.
+- **The SQLite side of write workloads is timed through its commit.**
+  pysqlite defers the commit, so timing `execute()` alone hides the journal
+  write + fsync that dominates a write transaction's tail (~12 ms for the
+  20k-row UPDATE/DELETE here — more than sqlb's whole run). The harness now
+  ends the clock after `c.commit()` for update-all, delete-all and
+  index-update; for read-only scripts it is a no-op. (An earlier harness
+  version timed execute() only, which made sqlb look 3-5x *slower* on
+  delete-all/update-all when it is in fact 1.5-2.6x faster end to end.)
 - One sqlb run = one process (open + schema load amortized over the whole
   script); one SQLite connection is held open across its statements — the
   same amortization.
 
 ## What would close the remaining gaps
 
+Seven of eleven workloads already beat SQLite-through-CPython. What is left:
+
 1. **In-place cell editing** (edit a record's bytes without the full
-   decode → `Vec<Value>` → re-encode round-trip) — update-all /
-   delete-all 2.7–4.6x → single digits.
+   decode → `Vec<Value>` → re-encode round-trip) — scan 1.27x and the
+   engine-only part of update-all/index-update toward parity; the write
+   workloads already win end to end on durability policy.
 2. **VDBE-style compiled statements or a bytecode cache** — insert-txn
-   1.8x → parity or better (per-statement parse dominates).
+   0.80x and every per-statement path: parse is ~0.5 µs of a ~2.2 µs
+   INSERT (see the cost breakdown above), so a reused plan is the largest
+   single lever left on the write path.
 3. **Long-lived process / server mode** — open+query and every per-process
-   floor (index-range's ~1 ms of start+parse).
+   floor (index-range's ~0.4 ms of start+parse).
 4. **Journal or WAL** — crash-rollback durability parity (a correctness
-   feature, not speed; WAL would also help concurrent readers).
+   feature, not speed; WAL would also help concurrent readers). Note the
+   trade is already visible in the numbers: sqlb's journal-free single
+   `fdatasync` is exactly why the commit-heavy workloads (autocommit,
+   update-all, delete-all, index-update) come out ahead.

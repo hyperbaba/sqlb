@@ -281,8 +281,12 @@ def main():
             t0 = time.monotonic()
             cur = c.execute(open(script_path).read().rstrip().rstrip(";"))
             cur.fetchall()
-            el = time.monotonic() - t0
+            # The commit is part of the operation: pysqlite defers it, so
+            # timing execute() alone would hide the journal write + fsync
+            # that the sqlb CLI run (execute + commit + close) includes.
+            # For read-only scripts it is a no-op.
             c.commit()
+            el = time.monotonic() - t0
             c.close()
             verify(db, n, check)
             return el
@@ -349,8 +353,10 @@ def main():
             c = sqlite3.connect(db)
             t0 = time.monotonic()
             c.execute(open(script_path).read().rstrip().rstrip(";"))
-            el = time.monotonic() - t0
+            # Commit inside the timing: the truncate's journal write +
+            # fsync is most of the operation's cost (see pair()).
             c.commit()
+            el = time.monotonic() - t0
             c.close()
             verify(db, 0, check_del)
             return el
@@ -439,8 +445,10 @@ def main():
         c = sqlite3.connect(db)
         t0 = time.monotonic()
         c.execute("UPDATE t SET n = 42")
-        el = time.monotonic() - t0
+        # Commit inside the timing — the journal write + fsync is part of
+        # the operation (see pair()).
         c.commit()
+        el = time.monotonic() - t0
         check_ixu(c)
         c.close()
         return el
