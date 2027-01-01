@@ -18,12 +18,26 @@ namespace sqlb.db
 pub struct Db {
     store: sqlb.store.Store
     schema: sqlb.schema.Schema
+    /// Statement cache: statement text -> parsed statements. Repeated
+    /// identical SQL (an app loop, a REPL re-run, a script that repeats a
+    /// statement) skips the parse on every occurrence after the first.
+    /// Unbounded in v1 but capped at 65536 entries (insertions stop at the
+    /// cap; nothing is evicted — parsed statements are small and a
+    /// connection's working set is typically a handful of texts).
+    cache: std.Map<str, Vec<sqlb.parser.Stmt>>
 }
 
 pub fn Db.open(path: str) -> Db needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError } {
     let store = sqlb.store.Store.open(path)?
     let schema = sqlb.schema.load(mut store)?
-    return Db { store: store, schema: schema }
+    return Db { store: store, schema: schema, cache: std.Map.new() }
+}
+
+/// A Db that stands for a failed open (the C API's conn.db): every use
+/// is gated by the caller's db_ok flag; the dead Store/Schema are never
+/// touched.
+pub fn Db.dead() -> Db {
+    return Db { store: sqlb.store.Store.dead(), schema: sqlb.schema.Schema.dead(), cache: std.Map.new() }
 }
 
 pub fn Db.close(move db: Db) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
@@ -136,7 +150,7 @@ pub fn stmt_complete(sql: str) -> bool {
 // running statements
 // ---------------------------------------------------------------------------
 
-priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str, binds: [sqlb.value.Value]) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
     // Transaction control first: it never touches the schema.
     if stmt is .Begin {
         sqlb.store.Store.begin(mut db.store)
@@ -203,12 +217,33 @@ priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.Stmt
     // DML: the schema is only read — no per-statement copy. reload_in_place
     // picks up a cookie bump (a foreign writer, or our own DDL above) only
     // when one happened.
-    let result = sqlb.exec.execute(mut db.store, db.schema, stmt)?
+    let result = sqlb.exec.execute(mut db.store, db.schema, stmt, binds)?
     sqlb.schema.reload_in_place(mut db.store, mut db.schema)?
     if !sqlb.store.Store.in_transaction(db.store) {
         sqlb.store.Store.commit(mut db.store)?
     }
     return result
+}
+
+/// Parse through the statement cache: a hit clones the parsed statements
+/// (skipping the parse), a miss parses and stores them (insertions stop at
+/// the cap). Keyed on the exact statement text — the parse is a pure
+/// function of the text, so a cached Stmt is always valid to run. Only the
+/// bound path uses it: repetition is the point there, and a cache on the
+/// plain run() path would tax every distinct statement of a script (measured:
+/// +0.7 µs per miss, insert-txn 1.00x → 1.30x) to serve a pattern real
+/// scripts do not show. SQLite's sqlite3_exec does not cache either.
+priv fn cached_parse(mut db: Db, sql: str) -> Vec<sqlb.parser.Stmt> fails { sqlb.parser.ParseError } {
+    let hit: Vec<sqlb.parser.Stmt> = try { db.cache.get(sql)? } catch { _ => [] }
+    if hit.len() > 0 {
+        return hit
+    }
+    let parsed = sqlb.parser.parse_sql(sql)?
+    if db.cache.len() < 65536 {
+        let ins = db.cache.insert(sql.clone(), parsed.clone())
+        let _ = ins
+    }
+    return parsed
 }
 
 /// Run exactly one statement.
@@ -220,7 +255,29 @@ pub fn Db.run(mut db: Db, sql: str) -> sqlb.exec.StmtResult needs { std.sys.Fs, 
     if stmts.len() > 1 {
         fail sqlb.exec.ExecError.Unsupported { what: "run() takes one statement; use run_script" }
     }
-    return run_stmt(mut db, stmts[0], sql)?
+    let empty: [sqlb.value.Value] = []
+    return run_stmt(mut db, stmts[0].clone(), sql, empty)?
+}
+
+/// Run exactly one statement with bind values for its `?` placeholders
+/// (0-based, in order of appearance — the parser's numbering). Parses
+/// through the statement cache: a bind loop's identical text skips the
+/// parse on every occurrence after the first.
+pub fn Db.run_bound(mut db: Db, sql: str, binds: [sqlb.value.Value]) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    let stmts = cached_parse(mut db, sql)?
+    if stmts.len() == 0 {
+        return sqlb.exec.StmtResult.Done
+    }
+    if stmts.len() > 1 {
+        fail sqlb.exec.ExecError.Unsupported { what: "run_bound() takes one statement" }
+    }
+    return run_stmt(mut db, stmts[0].clone(), sql, binds)?
+}
+
+/// Run an already-parsed statement (a prepared handle) with binds: the
+/// prepare-once/step-many path. No parse, no cache lookup.
+pub fn Db.run_prepared(mut db: Db, stmt: sqlb.parser.Stmt, sql: str, binds: [sqlb.value.Value]) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    return run_stmt(mut db, stmt, sql, binds)?
 }
 
 /// Run a whole script: split at top-level semicolons, run each statement

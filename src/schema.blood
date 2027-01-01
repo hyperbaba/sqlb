@@ -84,6 +84,11 @@ pub struct Schema {
     indexes: Vec<Index>
 }
 
+/// The empty schema (a dead Db carries one; nothing reads it).
+pub fn Schema.dead() -> Schema {
+    return Schema { cookie: 0, tables: [], indexes: [] }
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

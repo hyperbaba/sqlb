@@ -15,9 +15,13 @@ sqlb project notes:
   — the shipped profile tracks the code it was collected from.
 - Benchmarks: `python3 bench/bench.py --runs 5 --rows 20000`; results and the
   optimization history go in bench/RESULTS.md, the showcase table in README.md.
-- C ABI surface: `src/capi.blood` (cdylib). Test it with `./scripts/test-capi.sh`
-  (builds the lib + header, runs tests/capi_test.c against CPython-written
-  fixtures). Blood FFI facts learned the hard way while building it:
+- C ABI surface: `src/capi.blood` (cdylib) — exec + prepared statements
+  (`sqlb_prepare`/`sqlb_bind_int`/`double`/`text`/`null` (1-based)/`sqlb_step`/
+  `sqlb_reset`/`sqlb_finalize`; one prepared per connection) + result
+  accessors. Test it with `./scripts/test-capi.sh` (builds the lib + header,
+  runs tests/capi_test.c against CPython-written fixtures, then python
+  cross-checks the C-written db). Blood FFI facts learned the hard way while
+  building it:
   `@export` fns take no `fails` and no non-extern `needs` (provide services in
   the body); `std.mem.Arena`/`std.Unsafe` are services, not values; a mut-taking
   free fn's call site MUST write `mut <arg>` (convention_mismatch otherwise;
@@ -25,6 +29,22 @@ sqlb project notes:
   wraps the closure's return in another Option (return a tuple to avoid the
   double wrap); `CStr` returns are frame-arena-backed and only a narrow checker
   shape passes, so strings go OUT through caller `mut [u8]` buffers instead.
+- More Blood lessons from the statement-cache/prepare work: a tail
+  `return f()` on a failing call is rejected — write `return f()?`; `Map.get`
+  returns V and RAISES `std.NotFound` (not an Option); `is` pattern bindings
+  hold copies (mutate via an explicit local + write-back), while `mut x: T`
+  params and `mut conn.field` call sites are the in-place borrow convention —
+  that is how `Db.run` mutates the caller's db in a loop; `@derive(Clone)`
+  does not exist (non-linear types Clone automatically by their fields);
+  catch arms must produce the try block's type (dummy value + code variable;
+  an unreachable wildcard after full coverage is rejected); a bare `.Some(..)`
+  with no expected type is rejected (annotate the `let`); Vec supports index
+  assignment, and lint's `while_push_grow` wants a reserve before a push-growth
+  loop (or build with `Vec.filled`).
+- Perf trap: never clone a struct holding a GROWING container per call — the
+  C API's per-step `Db` clone deep-copied the dirty set and made the step loop
+  quadratic in transaction size (7.6 → 21.8 µs/step); borrowing in place made
+  it flat (2.5 µs/step). Measure cost curves (block timings), not averages.
 - Crash recovery: `./scripts/test-crash.sh` runs tests/crash_battery.py
   (kill -9 sqlb mid-run → CPython sqlite3 must recover) and
   tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover).

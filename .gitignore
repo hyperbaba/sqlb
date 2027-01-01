@@ -9,4 +9,5 @@
 /sqlb
 /sqlb.*
 /bench/work/
+/bench/capi-work/
 /scripts/pgo-work/

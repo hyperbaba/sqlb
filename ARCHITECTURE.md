@@ -20,7 +20,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/parse.y` (LALR) | `src/parser.blood` | Hand-written recursive-descent parser (Blood has no grammar generator; the AST is the same shape parse.y produces) |
 | `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs |
 | `src/main.c`, `src/shell.c` | `main.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages |
-| `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_script / close, statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs |
+| `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_bound / run_script / close + a statement cache on the bound path (text -> parsed statements), statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs, prepare/bind/step |
 
 ## B-tree design (sqlb's balance, vs SQLite's)
 
@@ -263,8 +263,8 @@ SQLite modules above and are the natural next steps.
   bulk-update path or drop/create).
 - Grammar: single-row `VALUES` only; select items are column names or `*`
   (no expressions, no `SELECT 1`, no aggregates); `WHERE`/`SET` compare
-  literals and column names (no arithmetic); no joins, `GROUP BY`,
-  `DISTINCT`. `AND`/`OR` fold left-associatively like parse.y and use
+  literals, column names and `?` bind parameters (no arithmetic); no joins,
+  `GROUP BY`, `DISTINCT`. `AND`/`OR` fold left-associatively like parse.y and use
   two-valued truth (NULL is false-ish in boolean position); a comparison
   with a NULL operand yields NULL and filters the row out, as in SQLite.
 - Column affinity is applied on write (`apply_affinity`) and to the literal
@@ -278,6 +278,26 @@ SQLite modules above and are the natural next steps.
   statement returns: a `BEGIN…ROLLBACK` after it clears the page cache, and
   uncommitted DDL pages would be lost) — so a `BEGIN` without `COMMIT` at
   REPL exit is rolled back, like the shell.
+- Bind parameters (`?`): parsed as `Expr.Placeholder` (0-based, in order
+  of appearance) and resolved to literals before execution — affinity,
+  index narrowing and the fused UPDATE paths keep matching on `Literal`
+  unchanged. Bind values come from the engine (`Db.run_bound`) or the C
+  API's prepare/bind/step path; the CLI runs literal SQL (no bind input).
+  Deviations from sqlite3.h: one prepared statement per connection; bind
+  slots are 1-based but capped at 32766 (no SQLITE_MAX_VARIABLE_NUMBER
+  machinery); blob values with embedded NULs are not bindable (CStr is
+  NUL-terminated — use a literal); `sqlb_reset` keeps the bind count
+  (filling with NULL), like sqlite3_reset.
+- Statement cache: the bound-statement path (`Db.run_bound`) caches parsed
+  statements per connection, keyed on the exact text (the parse is a pure
+  function of the text), so a bind loop's identical SQL skips the parse on
+  every occurrence after the first. Insertions stop at 65536 entries; no
+  eviction (v1). The plain `run()`/script path does NOT cache: a cache
+  there would tax every distinct statement of a script (+0.7 µs per miss,
+  measured: insert-txn 1.00x → 1.30x) to serve a repetition pattern real
+  scripts do not show — SQLite's `sqlite3_exec` does not cache either. The
+  prepare/step path is the explicit reuse mechanism and does not consult
+  the cache; schema loading does not use it.
 - `blood-lint.json` allows `unwired_export` (the value casts, b-tree
   navigation/verification and store header accessors are tested library
   surface for the next grammar steps) and `silent_catch` (the CLI's
@@ -307,11 +327,14 @@ directions against CPython's `sqlite3` (3.45.1):
 engine into a shared library (`src/capi.blood`). The surface is the
 sqlite3.h shape minus the cursor: `sqlb_open`/`sqlb_close` (opaque
 `uint64_t` handles over `std.hot` boxes), `sqlb_exec` (whole scripts,
-first-failure-stops, error codes + `sqlb_errmsg`), and the result
-accessors (`sqlb_column_count`/`row_count`/`column_name`/`cell_text`/
-`cell_type`/`changes`) reading the last statement's result.
+first-failure-stops, error codes + `sqlb_errmsg`), the prepared-statement
+path (`sqlb_prepare` / `sqlb_bind_int`/`double`/`text`/`null` (1-based
+slots) / `sqlb_step` / `sqlb_reset` / `sqlb_finalize` — parse once, bind,
+step many), and the result accessors (`sqlb_column_count`/`row_count`/
+`column_name`/`cell_text`/`cell_type`/`changes`) reading the last
+statement's result.
 
-Two design points worth noting:
+Three design points worth noting:
 
 - **Strings out go through caller-provided buffers** (`sqlb_cell_text(db,
   row, col, uint8_t *out, size_t cap)` — NUL-terminated, truncated safely,
@@ -319,11 +342,19 @@ Two design points worth noting:
   the checker's region rules only accept a narrow shape; routing every
   string through memory the caller owns removes the whole lifetime class
   of questions and costs one `memcpy` per accessor call.
-- **The connection is one boxed struct** (`Conn { db, err, result,
-  changes }`); mutators go through `try_with_box_mut`, readers through
-  `try_with_box`. The last result is stored as the `StmtResult` value
-  itself (an owned move) — accessors pattern-match it inside their
-  closures, so no borrow outlives the call.
+- **The connection is one boxed struct** (`Conn { db, db_ok, err, result,
+  changes, prepared, binds }`); mutators go through `try_with_box_mut`,
+  readers through `try_with_box`. The last result is stored as the
+  `StmtResult` value itself (an owned move) — accessors pattern-match it
+  inside their closures, so no borrow outlives the call.
+- **The db is a plain field, not an `Option`** — the run paths borrow it in
+  place (`Db.run(mut conn.db, ...)` is the in-place convention) and the
+  catch arms report through locals, because cloning the `Db` per call
+  deep-copies the page cache and the dirty set — which grows through a
+  transaction. That copy made the prepared-step loop quadratic in the
+  transaction size (7.6 → 21.8 µs/step over 20k rows); borrowing in place
+  made it flat (2.5 µs/step). A failed open leaves a dead `Db`
+  (`Db.dead()`, never touched; `db_ok` gates every use).
 
 Files are fully interchangeable with the CLI and CPython's `sqlite3`
 (verified both directions by `scripts/test-capi.sh` /
@@ -340,15 +371,19 @@ bounded range, indexed-column UPDATE, insert-with-maintenance) and
 open+query, with SQLite's durability modes measured separately. Results,
 the per-commit fsync matrix, the optimization history (what closed each
 gap) and the structural analysis of the remaining ones are in
-`bench/RESULTS.md`. Headlines: sqlb **beats** the SQLite C library through
-its Python client on **seven of eleven workloads** and matches two more —
-rowid point lookups (0.68x), per-statement-commit INSERT (0.74x — both
-engines journal every commit; sqlb's per-commit path is leaner), DELETE-all
-(0.82x), full scans (0.85–0.86x — sqlb formats every output row; SQLite's
-fetchall does not), indexed-column UPDATE (0.90x), inserts with index
-maintenance (0.95x); insert-txn (1.00x) and UPDATE-all (1.04x) are at
-parity now that the rollback journal gives both engines the same
-per-commit durability sequence. index-point (1.18x) is the last
-engine-level gap; index-range is at the per-process floor (engine work
-~0.3 ms). sqlb's process starts in ~0.5 ms versus 9–19 ms for a Python
-invocation.
+`bench/RESULTS.md`. The harness also reports a library-mode lane
+(`bench/capi_bench.c`): sqlb through its C API (prepare once, bind, step
+many) vs pysqlite's cached-statement execute. Headlines: sqlb **beats**
+the SQLite C library through its Python client on **seven of eleven
+workloads** and matches two more — rowid point lookups (0.73x),
+per-statement-commit INSERT (0.73x — both engines journal every commit;
+sqlb's per-commit path is leaner), DELETE-all (0.84x), full scans
+(0.89–0.91x — sqlb formats every output row; SQLite's fetchall does not),
+indexed-column UPDATE (0.99x), inserts with index maintenance (0.98x);
+insert-txn (1.09x) and UPDATE-all (1.02x) are at parity (single-commit
+rows move ±0.1x with window noise) now that the rollback journal gives
+both engines the same per-commit durability sequence. index-point (1.27x)
+is the last engine-level gap — the library-mode lane measures it without
+parse to hide behind (1.40x on prepared inserts); index-range is at the
+per-process floor (engine work ~0.3 ms). sqlb's process starts in ~0.5 ms
+versus 9–19 ms for a Python invocation.

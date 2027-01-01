@@ -27,3 +27,17 @@ cc tests/capi_test.c -I"$WORK" -L"$WORK" -lsqlb -o "$WORK/capi_test" \
     -Wl,-rpath,"$WORK"
 cd "$WORK"
 ./capi_test
+
+# The C-API-written database (prepared/bound inserts included) must satisfy
+# python: integrity ok, and the exact rows the C test left behind.
+python3 - "$WORK/capi_test.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "integrity_check"
+rows = c.execute("SELECT id, name FROM t ORDER BY id").fetchall()
+assert [r[0] for r in rows] == [1, 2, 3, 5], rows
+assert rows[0][1] == "dup" and rows[1][1] == "bob", rows
+assert rows[2][1] is None and rows[3][1] is None, rows
+c.close()
+print("capi db: python cross-check ok")
+PY

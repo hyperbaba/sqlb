@@ -24,35 +24,36 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **point-lookup** — 200 rowid seeks | 1.4 ms | 2.1 ms | **0.68x** ✅ |
-| **insert-autocommit** — 2k rows, per-statement commit | 10442 ms | 14172 ms | **0.74x** ✅ |
-| **delete-all** — DELETE 20k rows (truncate fast path) | 8.5 ms | 10.4 ms | **0.82x** ✅ |
-| **scan** — SELECT * 20k rows (sqlb formats every row) | 9.0 ms | 10.7 ms | **0.85x** ✅ |
-| **scan-sorted** — SELECT * ORDER BY id | 9.1 ms | 10.5 ms | **0.86x** ✅ |
-| **index-update** — UPDATE indexed column, 20k rows | 23.6 ms | 26.1 ms | **0.90x** ✅ |
-| **index-insert** — 2k rows with index maintenance | 32.7 ms | 34.2 ms | **0.95x** ✅ |
-| insert-txn — 20k rows, one transaction | 54.8 ms | 54.6 ms | 1.00x |
-| update-all — UPDATE 20k rows (fused bulk rewrite) | 14.0 ms | 13.5 ms | 1.04x |
-| index-point — 200 equality probes via index | 6.3 ms | 5.3 ms | 1.18x |
-| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.29x‡ |
+| **point-lookup** — 200 rowid seeks | 1.6 ms | 2.2 ms | **0.73x** ✅ |
+| **insert-autocommit** — 2k rows, per-statement commit | 10403 ms | 14300 ms | **0.73x** ✅ |
+| **delete-all** — DELETE 20k rows (truncate fast path) | 9.7 ms | 11.5 ms | **0.84x** ✅ |
+| **scan** — SELECT * 20k rows (sqlb formats every row) | 9.6 ms | 10.7 ms | **0.89x** ✅ |
+| **scan-sorted** — SELECT * ORDER BY id | 9.7 ms | 10.6 ms | **0.91x** ✅ |
+| **index-update** — UPDATE indexed column, 20k rows | 24.4 ms | 24.6 ms | **0.99x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 31.3 ms | 31.9 ms | **0.98x** ✅ |
+| insert-txn — 20k rows, one transaction | 56.7 ms | 51.9 ms | 1.09x |
+| update-all — UPDATE 20k rows (fused bulk rewrite) | 15.2 ms | 14.9 ms | 1.02x |
+| index-point — 200 equality probes via index | 7.0 ms | 5.5 ms | 1.27x |
+| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.48x‡ |
 
-Quiet-window runs (two consecutive runs agree within a few percent),
-best-of-5; the SQLite side of write workloads is timed through its commit.
-Full best/median tables, the durability matrix and per-workload analysis in
+Quiet-window runs, best-of-5; the SQLite side of write workloads is timed
+through its commit. Full best/median tables, the durability matrix, the
+library-mode (C API) lane and per-workload analysis in
 [bench/RESULTS.md](bench/RESULTS.md).
 ‡ Floor-bound: index-range's engine work is ~0.3 ms — the rest is process
 start + parse (~0.5 ms), which a long-lived process would eliminate.
 
 **sqlb beats the SQLite C library through its Python client on seven of
 eleven workloads and matches it on two more** — rowid point lookups
-(0.68x), per-statement-commit INSERT (0.74x — both engines journal every
-commit; sqlb's is leaner: no per-statement python FFI, in-process parse),
-DELETE-all (0.82x), full scans (0.85–0.86x — sqlb formats every output
-row; SQLite's fetchall does not), indexed-column UPDATE (0.90x) and
-inserts-with-index-maintenance (0.95x). insert-txn and update-all are at
-parity (1.00x / 1.04x): the rollback journal (a correctness feature, not
-a speed one) gave both engines the same per-commit durability sequence,
-and on single-commit workloads the engines are now even.
+(0.73x), per-statement-commit INSERT (0.73x — both engines journal every
+commit; sqlb's per-commit path is leaner: no per-statement python FFI,
+in-process parse), DELETE-all (0.84x), full scans (0.89–0.91x — sqlb
+formats every output row; SQLite's fetchall does not), indexed-column
+UPDATE (0.99x) and inserts-with-index-maintenance (0.98x). insert-txn and
+update-all are at parity (single-commit rows move ±0.1x with window
+noise): the rollback journal (a correctness feature, not a speed one) gave
+both engines the same per-commit durability sequence, and on single-commit
+workloads the engines are even.
 
 sqlb's process starts in **~0.5 ms**; a `python3 -c` invocation pays **9–19 ms**
 of interpreter start before its first query (desktop-session dependent).
@@ -83,6 +84,8 @@ fsyncs nothing and so has nothing to compare against. WAL, journal modes
 - `CREATE INDEX` / `DROP INDEX` — multi-column, ASC/DESC, UNIQUE enforced;
   real SQLite index b-trees in the same file
 - `INSERT` / `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) / `UPDATE` / `DELETE`
+- Bind parameters (`?`) through the engine and the C API's prepare/bind/step
+  path (the CLI runs literal SQL; placeholders are for embedders)
 - Index narrowing: rowid-alias seeks, equality seeks, one-sided range seeks,
   **bounded two-sided range scans**, bulk indexed-column UPDATE via
   index-reset + held-leaf append rebuild (unique indexes keep row-by-row
@@ -146,9 +149,9 @@ cc app.c -I. -L. -lsqlb -o app
 ```
 
 The surface mirrors sqlite3.h where it makes sense — an opaque handle,
-exec-with-error-message, result-set accessors — without a cursor/step
-(sqlb has no VDBE; a statement runs to completion and its result stays
-readable until the next exec):
+exec-with-error-message, a prepare/bind/step path, and result-set cell
+accessors. There is no row cursor (sqlb has no VDBE): a statement runs to
+completion and its result stays readable until the next exec/step:
 
 ```c
 #include "sqlb.h"
@@ -168,6 +171,26 @@ if (sqlb_exec(db, "SELECT * FROM nosuch") != 0)
 sqlb_close(db);
 ```
 
+Prepared statements — the prepare-once/step-many path for app loops:
+
+```c
+sqlb_prepare(db, "INSERT INTO t VALUES (?, ?);");    // parse once
+for (int i = 1; i <= 1000000; i++) {
+    sqlb_bind_int(db, 1, i);                          // 1-based slots
+    sqlb_bind_text(db, 2, "value");
+    sqlb_step(db);                                    // run with the binds
+}
+sqlb_finalize(db);
+```
+
+`sqlb_bind_int/double/text/null` fill the 1-based parameter slots (the
+sqlite3_bind_* convention); `sqlb_reset` puts them back to NULL,
+`sqlb_finalize` frees the statement. One prepared statement per
+connection; `sqlb_exec` is unaffected by it. The CLI bench measures sqlb
+as a process; `bench/bench.py` also reports a library-mode lane
+(`bench/capi_bench.c`) — sqlb driven through this API against pysqlite's
+cached-statement execute.
+
 Strings go out through caller-provided buffers (NUL-terminated, truncated
 safely, byte count returned) — every pointer the library hands back lives
 in memory the caller owns, so there are no lifetime rules. `sqlb_exec`
@@ -175,8 +198,9 @@ runs whole scripts (statements split at top-level semicolons; the first
 failure stops the script). Files are fully interchangeable with the
 sqlite3 CLI and CPython's `sqlite3` module — same on-disk format, verified
 both directions. Known limits: single-threaded per connection (handles are
-pinned to the opening thread), no aggregates/EXPLAIN/PRAGMA (the engine's
-SQL surface, see ARCHITECTURE.md).
+pinned to the opening thread), one prepared statement per connection, blob
+bind values with embedded NULs (use a literal), no aggregates/EXPLAIN/
+PRAGMA (the engine's SQL surface, see ARCHITECTURE.md).
 
 `scripts/test-capi.sh` builds the library and runs the full C test
 (`tests/capi_test.c`).

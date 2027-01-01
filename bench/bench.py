@@ -515,6 +515,154 @@ def main():
             print("| %s | %s | %.1f | %.1f | %.1f | %.1f | %.2fx |"
                   % (name, note, sb * 1e3, sm * 1e3, lb * 1e3, lm * 1e3, sb / lb))
 
+    capi_lane(runs, n)
+
+
+CAPI_WORK = os.path.join(HERE, "capi-work")
+
+
+def capi_lane(runs, n):
+    """Library mode: sqlb driven through its C API — open, prepare ONCE,
+    bind + step in a loop (bench/capi_bench.c) — against pysqlite's
+    cached-statement execute (the same prepare-once discipline; CPython's
+    sqlite3 caches prepared statements per connection). The table above
+    measures sqlb as a process; this measures the library it also ships
+    as. The sqlb side includes process start + open + prepare inside its
+    timed run (a subprocess either way); the pysqlite side is in-process
+    from a held connection — the same asymmetry the CLI harness notes for
+    open+query."""
+    os.makedirs(CAPI_WORK, exist_ok=True)
+    lib = os.path.join(CAPI_WORK, "libsqlb.so")
+    hdr = os.path.join(CAPI_WORK, "sqlb.h")
+    bench_bin = os.path.join(CAPI_WORK, "capi_bench")
+    srcs = [os.path.join(ROOT, "src", "capi.blood"),
+            os.path.join(ROOT, "src", "db.blood"),
+            os.path.join(ROOT, "src", "exec.blood"),
+            os.path.join(ROOT, "src", "parser.blood"),
+            os.path.join(ROOT, "src", "lexer.blood"),
+            os.path.join(HERE, "capi_bench.c")]
+    newest_src = max(os.path.getmtime(s) for s in srcs)
+    if not os.path.exists(lib) or os.path.getmtime(lib) < newest_src:
+        subprocess.run(["blood", "build", "--emit", "cdylib", "--emit-header", hdr,
+                        "-o", lib], cwd=ROOT, check=True, capture_output=True)
+        subprocess.run(["cc", os.path.join(HERE, "capi_bench.c"), "-I", CAPI_WORK,
+                        "-L", CAPI_WORK, "-lsqlb", "-o", bench_bin,
+                        "-Wl,-rpath", CAPI_WORK], check=True)
+
+    def run_capi(mode, db, rows):
+        r = subprocess.run([bench_bin, mode, db, str(rows)],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 0:
+            raise RuntimeError("capi_bench %s failed: %s" % (mode, r.stderr[:300]))
+        return float(r.stdout.strip()) / 1e3
+
+    def verify_capi(db, expect):
+        c = sqlite3.connect(db)
+        got = c.execute("SELECT count(*) FROM t").fetchone()[0]
+        assert got == expect, "capi db rows %r != %d" % (got, expect)
+        integ = c.execute("PRAGMA integrity_check").fetchone()[0]
+        assert integ == "ok", "capi db integrity %r" % (integ,)
+        c.close()
+
+    rows_ac = min(2000, n)
+    out = []
+
+    def record2(name, note, s, l):
+        out.append((name, note, s, l))
+
+    # ins-txn: n rows, one transaction on both sides
+    def c_txn():
+        db = os.path.join(WORK, "capi_txn.db")
+        fresh(db)
+        el = run_capi("ins-txn", db, n)
+        verify_capi(db, n)
+        return el
+
+    def l_txn():
+        db = os.path.join(WORK, "capi_txn_lite.db")
+        fresh(db)
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, r REAL, n INTEGER)")
+        t0 = time.monotonic()
+        c.execute("BEGIN")
+        for i in range(1, n + 1):
+            c.execute("INSERT INTO t VALUES (?, ?, ?, ?)",
+                      (i, "row-number-%d" % i, i * 1.1, i % 997))
+        c.commit()
+        el = time.monotonic() - t0
+        got = c.execute("SELECT count(*) FROM t").fetchone()[0]
+        assert got == n, got
+        c.close()
+        return el
+
+    record2("ins-txn-lib", "%d rows, one transaction; both sides prepare-once" % n,
+            best_of(c_txn, runs), best_of(l_txn, runs))
+
+    # ins-ac: per-statement commits, both sides journal every commit
+    def c_ac():
+        db = os.path.join(WORK, "capi_ac.db")
+        fresh(db)
+        return run_capi("ins-ac", db, rows_ac)
+
+    def l_ac():
+        db = os.path.join(WORK, "capi_ac_lite.db")
+        fresh(db)
+        c = sqlite3.connect(db, isolation_level=None)
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, r REAL, n INTEGER)")
+        t0 = time.monotonic()
+        for i in range(1, rows_ac + 1):
+            c.execute("INSERT INTO t VALUES (?, ?, ?, ?)",
+                      (i, "row-number-%d" % i, i * 1.1, i % 997))
+        el = time.monotonic() - t0
+        got = c.execute("SELECT count(*) FROM t").fetchone()[0]
+        assert got == rows_ac, got
+        c.close()
+        return el
+
+    record2("ins-autocommit-lib", "%d rows, per-statement commit; both sides journal" % rows_ac,
+            best_of(c_ac, runs), best_of(l_ac, runs))
+
+    # point: bound point lookups over a python-seeded database
+    seed = os.path.join(WORK, "capi_seed.db")
+    fresh(seed)
+    sc = sqlite3.connect(seed)
+    sc.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, r REAL, n INTEGER)")
+    sc.executemany("INSERT INTO t VALUES (?, ?, ?, ?)",
+                   [(i, "row-number-%d" % i, i * 1.1, i % 997) for i in range(1, n + 1)])
+    sc.commit()
+    sc.close()
+    probes = rows_ac
+
+    def c_point():
+        db = os.path.join(WORK, "capi_point.db")
+        shutil.copyfile(seed, db)
+        return run_capi("point", db, probes)
+
+    def l_point():
+        db = os.path.join(WORK, "capi_point_lite.db")
+        shutil.copyfile(seed, db)
+        c = sqlite3.connect(db)
+        t0 = time.monotonic()
+        for i in range(1, probes + 1):
+            c.execute("SELECT name FROM t WHERE id = ?", (i,)).fetchone()
+        el = time.monotonic() - t0
+        c.close()
+        return el
+
+    record2("point-lib", "%d bound probes via rowid seek" % probes,
+            best_of(c_point, runs), best_of(l_point, runs))
+
+    print()
+    print("Library mode (C API): sqlb prepared-statement loop (bench/capi_bench.c)")
+    print("vs pysqlite's cached-statement execute. sqlb's run includes process")
+    print("start + open + prepare; pysqlite is in-process from a held connection.")
+    print()
+    print("| workload | note | sqlb best (ms) | sqlb med (ms) | sqlite best (ms) | sqlite med (ms) | sqlb/sqlite |")
+    print("|---|---|---|---|---|---|---|")
+    for name, note, (sb, sm), (lb, lm) in out:
+        print("| %s | %s | %.1f | %.1f | %.1f | %.1f | %.2fx |"
+              % (name, note, sb * 1e3, sm * 1e3, lb * 1e3, lm * 1e3, sb / lb))
+
 
 if __name__ == "__main__":
     main()

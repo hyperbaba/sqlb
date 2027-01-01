@@ -106,7 +106,92 @@ int main(void) {
     rc = sqlb_exec(db, "SELECT * FROM t;");
     CHECK(sqlb_row_count(db) == 3, "after ROLLBACK rows = %lld", (long long)sqlb_row_count(db));
 
+    /* --- prepared statements: prepare once, bind, step many --- */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare insert rc=%d msg=%s", rc, (sqlb_errmsg(db, (uint8_t*)buf, sizeof buf), buf));
+    CHECK(sqlb_bind_int(db, 1, 4) == 0, "bind int 1");
+    CHECK(sqlb_bind_text(db, 2, "dave") == 0, "bind text 2");
+    CHECK(sqlb_bind_double(db, 3, 7.125) == 0, "bind double 3");
+    CHECK(sqlb_bind_int(db, 4, 400) == 0, "bind int 4");
+    rc = sqlb_step(db);
+    CHECK(rc == 0, "step insert rc=%d msg=%s", rc, (sqlb_errmsg(db, (uint8_t*)buf, sizeof buf), buf));
+    CHECK(sqlb_changes(db) == 1, "changes after bound insert = %llu", (unsigned long long)sqlb_changes(db));
+
+    /* bound SELECT: a point lookup through the prepared statement */
+    rc = sqlb_prepare(db, "SELECT name, val FROM t WHERE id = ?;");
+    CHECK(rc == 0, "prepare select rc=%d", rc);
+    CHECK(sqlb_bind_int(db, 1, 4) == 0, "bind select");
+    rc = sqlb_step(db);
+    CHECK(rc == 0 && sqlb_row_count(db) == 1, "bound select rows=%lld", (long long)sqlb_row_count(db));
+    txt(db, 0, 0, buf, sizeof buf); CHECK(strcmp(buf, "dave") == 0, "bound select cell='%s'", buf);
+    txt(db, 0, 1, buf, sizeof buf); CHECK(strcmp(buf, "7.125") == 0, "bound select real='%s'", buf);
+
+    /* stepping again without re-binding: the binds persist (same row) */
+    rc = sqlb_step(db);
+    CHECK(rc == 0 && sqlb_row_count(db) == 1, "step again (binds persist)");
+
+    /* reset: the binds go back to NULL — WHERE id = NULL matches nothing */
+    CHECK(sqlb_reset(db) == 0, "reset");
+    rc = sqlb_step(db);
+    CHECK(rc == 0 && sqlb_row_count(db) == 0, "after reset rows=%lld", (long long)sqlb_row_count(db));
+
+    /* BindMismatch: 4 placeholders, only 2 bound */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare mismatch");
+    CHECK(sqlb_bind_int(db, 1, 7) == 0, "bind mm1");
+    CHECK(sqlb_bind_int(db, 2, 70) == 0, "bind mm2");
+    rc = sqlb_step(db);
+    CHECK(rc == 4, "bind mismatch rc=%d", rc);
+    sqlb_errmsg(db, (uint8_t *)buf, sizeof buf);
+    CHECK(strstr(buf, "unbound parameter") != NULL, "bind mismatch msg='%s'", buf);
+
+    /* bind index contract: 1-based, capped */
+    CHECK(sqlb_bind_int(db, 0, 1) == -3, "bind idx 0 != -3");
+    CHECK(sqlb_bind_int(db, 40000, 1) == -3, "bind idx 40000 != -3");
+
+    /* bound UPDATE + DELETE */
+    rc = sqlb_prepare(db, "UPDATE t SET n = ? WHERE id > ?;");
+    CHECK(rc == 0, "prepare update");
+    CHECK(sqlb_bind_int(db, 1, 999) == 0, "bind upd1");
+    CHECK(sqlb_bind_int(db, 2, 2) == 0, "bind upd2");
+    rc = sqlb_step(db);
+    CHECK(rc == 0 && sqlb_changes(db) == 2, "bound update changes=%llu (want 2: rows 3,4)",
+          (unsigned long long)sqlb_changes(db));
+
+    rc = sqlb_prepare(db, "DELETE FROM t WHERE id = ?;");
+    CHECK(rc == 0, "prepare delete");
+    CHECK(sqlb_bind_int(db, 1, 4) == 0, "bind del");
+    rc = sqlb_step(db);
+    CHECK(rc == 0 && sqlb_changes(db) == 1, "bound delete changes=%llu", (unsigned long long)sqlb_changes(db));
+    rc = sqlb_exec(db, "SELECT id FROM t ORDER BY id;");
+    CHECK(rc == 0 && sqlb_row_count(db) == 3, "rows after bound delete = %lld", (long long)sqlb_row_count(db));
+
+    /* bind_null round trip */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare null-bind");
+    CHECK(sqlb_bind_int(db, 1, 5) == 0, "bind n1");
+    CHECK(sqlb_bind_null(db, 2) == 0, "bind null 2");
+    CHECK(sqlb_bind_double(db, 3, 0.5) == 0, "bind d3");
+    CHECK(sqlb_bind_int(db, 4, 500) == 0, "bind i4");
+    rc = sqlb_step(db);
+    CHECK(rc == 0, "null-bind insert rc=%d", rc);
+    rc = sqlb_exec(db, "SELECT name FROM t WHERE id = 5;");
+    CHECK(rc == 0 && sqlb_row_count(db) == 1 && sqlb_cell_type(db, 0, 0) == 5, "NULL name round trip");
+
+    /* finalize: the statement is gone, the connection stays usable */
+    CHECK(sqlb_finalize(db) == 0, "finalize");
+    rc = sqlb_step(db);
+    CHECK(rc == -2, "step after finalize = %d (want -2)", rc);
+    rc = sqlb_exec(db, "SELECT name FROM t WHERE id = 1;");
+    CHECK(rc == 0, "exec after finalize rc=%d", rc);
+
     /* --- bad handle --- */
+    CHECK(sqlb_prepare(12345, "SELECT 1;") == 9, "prepare bad handle != 9");
+    CHECK(sqlb_step(12345) == 9, "step bad handle != 9");
+    CHECK(sqlb_bind_int(12345, 1, 1) == 9, "bind_int bad handle != 9");
+    CHECK(sqlb_bind_text(12345, 1, "x") == 9, "bind_text bad handle != 9");
+    CHECK(sqlb_reset(12345) == 9, "reset bad handle != 9");
+    CHECK(sqlb_finalize(12345) == 9, "finalize bad handle != 9");
     CHECK(sqlb_close(12345) == 1, "close bad handle != 1");
     CHECK(sqlb_changes(12345) == 0, "changes bad handle != 0");
 
@@ -118,7 +203,7 @@ int main(void) {
     db = sqlb_open("capi_test.db");
     CHECK(db != 0, "reopen");
     rc = sqlb_exec(db, "SELECT name FROM t ORDER BY id;");
-    CHECK(rc == 0 && sqlb_row_count(db) == 3, "reopen select");
+    CHECK(rc == 0 && sqlb_row_count(db) == 4, "reopen select rows=%lld", (long long)sqlb_row_count(db));
     txt(db, 2, 0, buf, sizeof buf); CHECK(strcmp(buf, "") == 0 && sqlb_cell_type(db, 2, 0) == 5, "reopened NULL name");
     CHECK(sqlb_close(db) == 0, "reopen close");
 

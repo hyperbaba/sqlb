@@ -98,6 +98,7 @@ priv fn run_catched(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> 
         sqlb.exec.ExecError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
         sqlb.exec.ExecError.NoSuchColumn { table, column } => { err_out("no such column: ${table}.${column}"); failed = true; [] },
         sqlb.exec.ExecError.ValuesMismatch { table } => { err_out("wrong number of values for table ${table}"); failed = true; [] },
+        sqlb.exec.ExecError.BindMismatch { needed, given } => { err_out("unbound parameter ${needed}: only ${given} bound"); failed = true; [] },
         sqlb.exec.ExecError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); failed = true; [] },
         sqlb.exec.ExecError.NoTransaction => { err_out("no transaction is active"); failed = true; [] },
         sqlb.exec.ExecError.TransactionActive => { err_out("transaction is already active"); failed = true; [] },

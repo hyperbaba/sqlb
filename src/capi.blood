@@ -1,10 +1,19 @@
 // C ABI surface: sqlb as a shared library.
 //
 // The API mirrors sqlite3.h where it makes sense — an opaque database
-// handle, exec-with-error-message, and result-set cell accessors — but
-// there is no cursor/step: a statement runs to completion (sqlb has no
-// VDBE), and the last statement's result stays readable until the next
-// exec, exactly like sqlite3_column_* after a completed step.
+// handle, exec-with-error-message, a prepare/bind/step path, and
+// result-set cell accessors — but there is no row cursor: a statement
+// runs to completion (sqlb has no VDBE), and the last statement's result
+// stays readable until the next exec/step, exactly like sqlite3_column_*
+// after a completed step.
+//
+// Prepared statements (sqlb_prepare/sqlb_bind_*/sqlb_step/sqlb_reset/
+// sqlb_finalize): parse once, bind 1-based parameter slots (the
+// sqlite3_bind_* convention), step many times — the prepare-once/
+// step-many path for app loops. One prepared statement per connection;
+// sqlb_exec is unaffected by it. Bind values persist until re-bound,
+// reset (back to NULL) or finalized. Blob values with embedded NULs are
+// not bindable in v1 (use a literal).
 //
 // Strings cross the boundary two ways:
 //   - IN as a CStr (`const char *`); a NULL pointer is passed as an error
@@ -44,21 +53,32 @@ priv const TYPE_BLOB: i64 = 4
 priv const TYPE_NULL: i64 = 5
 
 /// One connection: the database (None when the open failed or after
-/// close), the last error text, the last statement's result, and the last
-/// DML row count.
+/// close), the last error text, the last statement's result, the last
+/// DML row count, the prepared statement (prepare/step path) and its
+/// current bind values.
 pub struct Conn {
-    db: Option<sqlb.db.Db>
+    /// The database. A failed open leaves a dead Db here (never touched);
+    /// db_ok gates every use. Plain (not Option) so the run paths can
+    /// borrow it in place — cloning it per call would deep-copy the page
+    /// cache and dirty set, which grows through a transaction.
+    db: sqlb.db.Db
+    db_ok: bool
     err: str
     result: sqlb.exec.StmtResult
     changes: u64
+    prepared: Option<(sqlb.parser.Stmt, str)>
+    binds: Vec<sqlb.value.Value>
 }
 
 priv fn dead_conn() -> Conn {
     return Conn {
-        db: .None
+        db: sqlb.db.Db.dead()
+        db_ok: false
         err: ""
         result: sqlb.exec.StmtResult.Done
         changes: 0
+        prepared: .None
+        binds: []
     }
 }
 
@@ -70,59 +90,182 @@ priv fn dead_conn() -> Conn {
 /// printing.
 priv fn Conn.run_script_text(mut conn: Conn, text: str) -> i32 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
     let chunks = sqlb.db.split_statements(text)
-    let db_o = conn.db.clone()
-    if db_o is .Some(d) {
-        let d2 = d
-        let code: i32 = 0
-        let i: u64 = 0
-        while i < chunks.len() {
-            let ran = d2.run(chunks[i]) catch {
-                sqlb.exec.ExecError.NoSuchTable { name } => { conn.err = "no such table: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.NoSuchColumn { table, column } => { conn.err = "no such column: ${table}.${column}"; code = 3; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.ValuesMismatch { table } => { conn.err = "wrong number of values for table ${table}"; code = 4; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.UniqueConstraint { cols } => { conn.err = "UNIQUE constraint failed: ${cols}"; code = 5; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.NoTransaction => { conn.err = "no transaction is active"; code = 6; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.TransactionActive => { conn.err = "transaction is already active"; code = 6; sqlb.exec.StmtResult.Done },
-                sqlb.exec.ExecError.Unsupported { what } => { conn.err = "unsupported: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
-                sqlb.parser.ParseError.Unexpected { found } => { conn.err = "syntax error near ${found}"; code = 1; sqlb.exec.StmtResult.Done },
-                sqlb.parser.ParseError.Eof => { conn.err = "unexpected end of input"; code = 1; sqlb.exec.StmtResult.Done },
-                sqlb.parser.ParseError.Unsupported { what } => { conn.err = "unsupported: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.Malformed { what } => { conn.err = "malformed schema: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.TableExists { name } => { conn.err = "table ${name} already exists"; code = 5; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.NoSuchTable { name } => { conn.err = "no such table: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.IndexExists { name } => { conn.err = "index ${name} already exists"; code = 7; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.NoSuchIndex { name } => { conn.err = "no such index: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.UniqueConstraint { cols } => { conn.err = "UNIQUE constraint failed: ${cols}"; code = 5; sqlb.exec.StmtResult.Done },
-                sqlb.schema.SchemaError.Unsupported { what } => { conn.err = "unsupported schema: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
-                sqlb.store.StoreError.NotADatabase => { conn.err = "file is not a database"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.store.StoreError.Corrupted { what } => { conn.err = "database corrupted: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.store.StoreError.BadPageSize { size } => { conn.err = "bad page size: ${size}"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.store.StoreError.BadEncoding { enc } => { conn.err = "bad text encoding: ${enc}"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.store.StoreError.WalUnsupported { version } => { conn.err = "WAL mode not supported (version ${version})"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.btree.BTreeError.Corrupted { what } => { conn.err = "corrupted b-tree: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.btree.BTreeError.Overfull => { conn.err = "b-tree page overfull"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.record.RecordError.Truncated => { conn.err = "truncated record"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.record.RecordError.BadHeader => { conn.err = "bad record header"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.record.RecordError.BadText => { conn.err = "bad record text"; code = 8; sqlb.exec.StmtResult.Done },
-                sqlb.varint.VarintError.Truncated => { conn.err = "truncated varint"; code = 8; sqlb.exec.StmtResult.Done },
-                _ => { conn.err = "internal error"; code = 9; sqlb.exec.StmtResult.Done }
+    if !conn.db_ok {
+        // The open failed earlier; conn.err already carries the real reason
+        // ("file is not a database", "malformed schema", ...). Report it with
+        // the storage error code instead of masking it.
+        return 8
+    }
+    let code: i32 = 0
+    // The catch arms write these locals, not conn: conn.db is borrowed for
+    // each run() call, so conn cannot be mutated until they are done.
+    let err_o: Option<str> = .None
+    let i: u64 = 0
+    while i < chunks.len() {
+        let ran = sqlb.db.Db.run(mut conn.db, chunks[i]) catch {
+                sqlb.exec.ExecError.NoSuchTable { name } => { err_o = .Some("no such table: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.NoSuchColumn { table, column } => { err_o = .Some("no such column: ${table}.${column}"); code = 3; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.ValuesMismatch { table } => { err_o = .Some("wrong number of values for table ${table}"); code = 4; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.BindMismatch { needed, given } => { err_o = .Some("unbound parameter ${needed}: only ${given} bound"); code = 4; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.UniqueConstraint { cols } => { err_o = .Some("UNIQUE constraint failed: ${cols}"); code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.NoTransaction => { err_o = .Some("no transaction is active"); code = 6; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.TransactionActive => { err_o = .Some("transaction is already active"); code = 6; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.Unsupported { what } => { err_o = .Some("unsupported: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Unexpected { found } => { err_o = .Some("syntax error near ${found}"); code = 1; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Eof => { err_o = .Some("unexpected end of input"); code = 1; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Unsupported { what } => { err_o = .Some("unsupported: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.Malformed { what } => { err_o = .Some("malformed schema: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.TableExists { name } => { err_o = .Some("table ${name} already exists"); code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.NoSuchTable { name } => { err_o = .Some("no such table: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.IndexExists { name } => { err_o = .Some("index ${name} already exists"); code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.NoSuchIndex { name } => { err_o = .Some("no such index: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_o = .Some("UNIQUE constraint failed: ${cols}"); code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.Unsupported { what } => { err_o = .Some("unsupported schema: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.NotADatabase => { err_o = .Some("file is not a database"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.Corrupted { what } => { err_o = .Some("database corrupted: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.BadPageSize { size } => { err_o = .Some("bad page size: ${size}"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.BadEncoding { enc } => { err_o = .Some("bad text encoding: ${enc}"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.WalUnsupported { version } => { err_o = .Some("WAL mode not supported (version ${version})"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.btree.BTreeError.Corrupted { what } => { err_o = .Some("corrupted b-tree: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.btree.BTreeError.Overfull => { err_o = .Some("b-tree page overfull"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.Truncated => { err_o = .Some("truncated record"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.BadHeader => { err_o = .Some("bad record header"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.BadText => { err_o = .Some("bad record text"); code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.varint.VarintError.Truncated => { err_o = .Some("truncated varint"); code = 8; sqlb.exec.StmtResult.Done },
+                _ => { err_o = .Some("internal error"); code = 9; sqlb.exec.StmtResult.Done }
             }
-            if code != 0 {
-                break
-            }
-            if ran is sqlb.exec.StmtResult.Changes(n) {
-                conn.changes = n
-            }
-            conn.result = ran
-            i += 1
+        if code != 0 {
+            break
         }
-        conn.db = .Some(d2)
+        if ran is sqlb.exec.StmtResult.Changes(n) {
+            conn.changes = n
+        }
+        conn.result = ran
+        i += 1
+    }
+    if code != 0 {
+        conn.err = err_o ?? ""
+    }
+    return code
+}
+
+// ---------------------------------------------------------------------------
+// prepared statements (prepare once, bind, step many)
+// ---------------------------------------------------------------------------
+
+/// Bind a value at the 1-based parameter slot `idx` (the sqlite3_bind_*
+/// convention), growing the bind vector with NULLs as needed.
+priv fn Conn.bind_value(mut conn: Conn, idx: u64, move v: sqlb.value.Value) -> i32 {
+    if conn.prepared is .None {
+        conn.err = "no prepared statement"
+        return -2
+    }
+    if idx == 0 || idx > 32766 {
+        conn.err = "bind index out of range (1-based, max 32766)"
+        return -3
+    }
+    let n = conn.binds.len()
+    if n < idx {
+        let nb: Vec<sqlb.value.Value> = Vec.filled(idx, sqlb.value.Value.Null)
+        let gi: u64 = 0
+        while gi < n {
+            nb[gi] = conn.binds[gi].clone()
+            gi += 1
+        }
+        conn.binds = nb
+    }
+    conn.binds[idx - 1] = v
+    conn.err = ""
+    return 0
+}
+
+/// Parse exactly one statement and store it as the connection's prepared
+/// statement, clearing the previous binds. (The parse is not cached:
+/// prepare/step is the explicit path; sqlb_exec/run keeps its own cache.)
+priv fn Conn.prepare_text(mut conn: Conn, text: str) -> i32 {
+    if !conn.db_ok {
+        // The open failed earlier; conn.err already carries the real reason.
+        return 8
+    }
+    let code: i32 = 0
+    let parsed = try { sqlb.parser.parse_one(text)? } catch {
+        sqlb.parser.ParseError.Unexpected { found } => { conn.err = "syntax error near ${found}"; code = 1; sqlb.parser.Stmt.Begin },
+        sqlb.parser.ParseError.Eof => { conn.err = "unexpected end of input"; code = 1; sqlb.parser.Stmt.Begin },
+        sqlb.parser.ParseError.Unsupported { what } => { conn.err = "unsupported: ${what}"; code = 7; sqlb.parser.Stmt.Begin }
+    }
+    if code != 0 {
         return code
     }
-    // The open failed earlier; conn.err already carries the real reason
-    // ("file is not a database", "malformed schema", ...). Report it with
-    // the storage error code instead of masking it.
-    return 8
+    conn.prepared = .Some((parsed, text.clone()))
+    conn.binds = []
+    conn.err = ""
+    return 0
+}
+
+/// Run the prepared statement with the current bind values. The bind
+/// values persist until re-bound, reset or finalized (the caller re-binds
+/// before each step, like sqlite3_step on a reused statement). Keep the
+/// catch arms in sync with run_script_text — same error surface.
+priv fn Conn.step_prepared(mut conn: Conn) -> i32 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    if conn.prepared is .None {
+        conn.err = "no prepared statement"
+        return -2
+    }
+    if !conn.db_ok {
+        // The open failed earlier; conn.err already carries the real reason.
+        return 8
+    }
+    let code: i32 = 0
+    // The catch arms write these locals, not conn: the database, the
+    // statement and the binds are all borrowed from conn for the whole
+    // call (no per-step clones — `mut db: Db` is the in-place convention),
+    // so conn cannot be mutated until they are done.
+    let err_o: Option<str> = .None
+    let ran: sqlb.exec.StmtResult = sqlb.exec.StmtResult.Done
+    if conn.prepared is .Some(pair) {
+        let ran2 = sqlb.db.Db.run_prepared(mut conn.db, pair.0, pair.1, conn.binds.view_of()) catch {
+            sqlb.exec.ExecError.NoSuchTable { name } => { err_o = .Some("no such table: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.NoSuchColumn { table, column } => { err_o = .Some("no such column: ${table}.${column}"); code = 3; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.ValuesMismatch { table } => { err_o = .Some("wrong number of values for table ${table}"); code = 4; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.BindMismatch { needed, given } => { err_o = .Some("unbound parameter ${needed}: only ${given} bound"); code = 4; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.UniqueConstraint { cols } => { err_o = .Some("UNIQUE constraint failed: ${cols}"); code = 5; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.NoTransaction => { err_o = .Some("no transaction is active"); code = 6; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.TransactionActive => { err_o = .Some("transaction is already active"); code = 6; sqlb.exec.StmtResult.Done },
+            sqlb.exec.ExecError.Unsupported { what } => { err_o = .Some("unsupported: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+            sqlb.parser.ParseError.Unexpected { found } => { err_o = .Some("syntax error near ${found}"); code = 1; sqlb.exec.StmtResult.Done },
+            sqlb.parser.ParseError.Eof => { err_o = .Some("unexpected end of input"); code = 1; sqlb.exec.StmtResult.Done },
+            sqlb.parser.ParseError.Unsupported { what } => { err_o = .Some("unsupported: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.Malformed { what } => { err_o = .Some("malformed schema: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.TableExists { name } => { err_o = .Some("table ${name} already exists"); code = 5; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.NoSuchTable { name } => { err_o = .Some("no such table: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.IndexExists { name } => { err_o = .Some("index ${name} already exists"); code = 7; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.NoSuchIndex { name } => { err_o = .Some("no such index: ${name}"); code = 2; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_o = .Some("UNIQUE constraint failed: ${cols}"); code = 5; sqlb.exec.StmtResult.Done },
+            sqlb.schema.SchemaError.Unsupported { what } => { err_o = .Some("unsupported schema: ${what}"); code = 7; sqlb.exec.StmtResult.Done },
+            sqlb.store.StoreError.NotADatabase => { err_o = .Some("file is not a database"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.store.StoreError.Corrupted { what } => { err_o = .Some("database corrupted: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.store.StoreError.BadPageSize { size } => { err_o = .Some("bad page size: ${size}"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.store.StoreError.BadEncoding { enc } => { err_o = .Some("bad text encoding: ${enc}"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.store.StoreError.WalUnsupported { version } => { err_o = .Some("WAL mode not supported (version ${version})"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.btree.BTreeError.Corrupted { what } => { err_o = .Some("corrupted b-tree: ${what}"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.btree.BTreeError.Overfull => { err_o = .Some("b-tree page overfull"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.record.RecordError.Truncated => { err_o = .Some("truncated record"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.record.RecordError.BadHeader => { err_o = .Some("bad record header"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.record.RecordError.BadText => { err_o = .Some("bad record text"); code = 8; sqlb.exec.StmtResult.Done },
+            sqlb.varint.VarintError.Truncated => { err_o = .Some("truncated varint"); code = 8; sqlb.exec.StmtResult.Done },
+            _ => { err_o = .Some("internal error"); code = 9; sqlb.exec.StmtResult.Done }
+        }
+        ran = ran2
+    }
+    if code != 0 {
+        conn.err = err_o ?? ""
+        return code
+    }
+    if ran is sqlb.exec.StmtResult.Changes(n) {
+        conn.changes = n
+    }
+    conn.result = ran
+    return 0
 }
 
 // ---------------------------------------------------------------------------
@@ -198,11 +341,16 @@ pub fn sqlb_open(path: Option<std.ffi.CStr>) -> u64 {
             sqlb.schema.SchemaError.Unsupported { what } => { open_err = "unsupported schema"; .None },
             _ => { open_err = "cannot open database"; .None }
         }
+        let db_ok = db_o is .Some(_)
+        let db_dead = sqlb.db.Db.dead()
         let conn = Conn {
-            db: db_o
+            db: db_o ?? db_dead
+            db_ok: db_ok
             err: open_err
             result: sqlb.exec.StmtResult.Done
             changes: 0
+            prepared: .None
+            binds: []
         }
         let r = std.hot.try_box_new(conn)
         if r is .Ok(raw) {
@@ -218,22 +366,23 @@ pub fn sqlb_open(path: Option<std.ffi.CStr>) -> u64 {
 @export("sqlb_close")
 pub fn sqlb_close(db: u64) -> i32 {
     provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
-        let b = std.hot.try_with_box(db, |v: Conn| -> (bool, Option<sqlb.db.Db>) {
-            return (true, v.db.clone())
+        let b = std.hot.try_with_box(db, |v: Conn| -> (bool, bool, sqlb.db.Db) {
+            return (true, v.db_ok, v.db.clone())
         })
         if b is .None {
             return 1
         }
-        let fb: (bool, Option<sqlb.db.Db>) = (false, .None)
+        let fb: (bool, bool, sqlb.db.Db) = (false, false, sqlb.db.Db.dead())
         let got = b ?? fb
         if !got.0 {
             return 1
         }
-        if got.1 is .Some(d) {
+        let (_, db_ok, dbv) = got
+        if db_ok {
             // A close-time I/O error has no handle left to report through;
             // the trap channel carries it. The bool keeps the catch a
             // meaningful value instead of a silent ()-swallow.
-            let closed = try { sqlb.db.Db.close(move d)?; true } catch {
+            let closed = try { sqlb.db.Db.close(move dbv)?; true } catch {
                 _ => false
             }
             let _ = closed
@@ -431,5 +580,156 @@ pub fn sqlb_cell_type(db: u64, row: u64, col: u64) -> i64 {
             return x
         }
         return -1
+    }
+}
+// ---------------------------------------------------------------------------
+// prepared statements: prepare once, bind, step many
+// ---------------------------------------------------------------------------
+
+/// Parse exactly one statement and make it the connection's prepared
+/// statement (replacing any previous one; binds are cleared). The statement
+/// is NOT run — sqlb_step does that with the current bind values. Returns
+/// 0 on success; a parse error is returned as its code and explained by
+/// sqlb_errmsg. A multi-statement text is unsupported (code 7).
+@export("sqlb_prepare")
+pub fn sqlb_prepare(db: u64, sql: Option<std.ffi.CStr>) -> i32 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let text: str = ""
+        if sql is .Some(c) {
+            text = c.to_str() ?? ""
+        }
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.prepare_text(text)
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind an integer at the 1-based parameter slot `idx` (the sqlite3_bind_*
+/// convention; slots are filled with NULL until bound). Grows the bind
+/// vector as needed. Returns 0, or -2 (no prepared statement), -3 (index
+/// out of range: 0 or > 32766), 9 (invalid handle).
+@export("sqlb_bind_int")
+pub fn sqlb_bind_int(db: u64, idx: u64, v: i64) -> i32 {
+    provide { std.sys.Host } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.bind_value(idx, sqlb.value.Value.Int(v))
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind a double at the 1-based parameter slot `idx`.
+@export("sqlb_bind_double")
+pub fn sqlb_bind_double(db: u64, idx: u64, v: f64) -> i32 {
+    provide { std.sys.Host } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.bind_value(idx, sqlb.value.Value.Real(v))
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind text (NUL-terminated) at the 1-based parameter slot `idx`. A NULL
+/// pointer binds the empty string; sqlb_bind_null binds NULL itself.
+/// (Blobs with embedded NULs are not bindable in v1 — use a literal.)
+@export("sqlb_bind_text")
+pub fn sqlb_bind_text(db: u64, idx: u64, s: Option<std.ffi.CStr>) -> i32 {
+    provide { std.sys.Host } {
+        let text: str = ""
+        if s is .Some(c) {
+            text = c.to_str() ?? ""
+        }
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.bind_value(idx, sqlb.value.Value.Text(text.clone()))
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind SQL NULL at the 1-based parameter slot `idx`.
+@export("sqlb_bind_null")
+pub fn sqlb_bind_null(db: u64, idx: u64) -> i32 {
+    provide { std.sys.Host } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.bind_value(idx, sqlb.value.Value.Null)
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Run the prepared statement with the current bind values. The result
+/// stays readable through the column/cell accessors, exactly like
+/// sqlb_exec's. Bind values persist until re-bound, reset or finalized.
+/// Returns 0 on success, a negative code for a contract violation (-2 no
+/// prepared statement), or the execution error code (sqlb_errmsg explains
+/// it). A BindMismatch (too few binds for the statement's `?`s) is code 4.
+@export("sqlb_step")
+pub fn sqlb_step(db: u64) -> i32 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.step_prepared()
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Reset the prepared statement's bind values to NULL (the sqlite3_reset
+/// semantics: the statement stays prepared, the binds go back to NULL).
+/// Returns 0, -2 (no prepared statement) or 9 (invalid handle).
+@export("sqlb_reset")
+pub fn sqlb_reset(db: u64) -> i32 {
+    provide { std.sys.Host } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            if conn.prepared is .None {
+                conn.err = "no prepared statement"
+                return -2
+            }
+            let n = conn.binds.len()
+            let nb: Vec<sqlb.value.Value> = Vec.filled(n, sqlb.value.Value.Null)
+            conn.binds = nb
+            conn.err = ""
+            return 0
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Free the prepared statement (the connection stays usable). Returns 0,
+/// or 9 for an invalid handle.
+@export("sqlb_finalize")
+pub fn sqlb_finalize(db: u64) -> i32 {
+    provide { std.sys.Host } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            conn.prepared = .None
+            conn.binds = []
+            conn.err = ""
+            return 0
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
     }
 }

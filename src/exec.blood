@@ -27,6 +27,9 @@ pub enum ExecError {
     NoSuchTable { name: str }
     NoSuchColumn { table: str, column: str }
     ValuesMismatch { table: str }
+    /// A `?` bind parameter has no value: `needed` is the 1-based parameter
+    /// number the statement requires, `given` how many were supplied.
+    BindMismatch { needed: u64, given: u64 }
     UniqueConstraint { cols: str }
     NoTransaction
     TransactionActive
@@ -193,6 +196,11 @@ priv fn value_rowid(v: sqlb.value.Value) -> i64 fails { ExecError } {
 priv fn eval_expr(e: sqlb.parser.Expr, tbl: sqlb.schema.Table, row: [sqlb.value.Value]) -> sqlb.value.Value fails { ExecError } {
     if e is .Literal(v) {
         return v.clone()
+    }
+    if e is .Placeholder(i) {
+        // Only reachable when execute() skipped resolution because no binds
+        // were supplied: the statement needs at least parameter i+1.
+        fail ExecError.BindMismatch { needed: i + 1, given: 0 }
     }
     if e is .Column(name) {
         let idx = column_index(tbl, name)
@@ -1059,29 +1067,105 @@ priv fn exec_delete(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, del: sq
 // entry point
 // ---------------------------------------------------------------------------
 
+/// Replace every `?` in an expression tree with its bound value. Resolving
+/// to literals (instead of threading binds through eval_expr and the
+/// narrowing fast paths) keeps affinity, index narrowing and the fused
+/// UPDATE paths unchanged — they all match on Literal already.
+priv fn resolve_expr(move e: sqlb.parser.Expr, binds: [sqlb.value.Value]) -> sqlb.parser.Expr fails { ExecError } {
+    if e is .Placeholder(i) {
+        if i < binds.len() {
+            return .Literal(binds[i].clone())
+        }
+        fail ExecError.BindMismatch { needed: i + 1, given: binds.len() }
+    }
+    if e is .Not(a) {
+        return .Not(resolve_expr(a.clone(), binds)?)
+    }
+    if e is .And(a, b) {
+        return .And(resolve_expr(a.clone(), binds)?, resolve_expr(b.clone(), binds)?)
+    }
+    if e is .Or(a, b) {
+        return .Or(resolve_expr(a.clone(), binds)?, resolve_expr(b.clone(), binds)?)
+    }
+    if e is .Cmp(op, l, r) {
+        return .Cmp(op, resolve_expr(l.clone(), binds)?, resolve_expr(r.clone(), binds)?)
+    }
+    return e
+}
+
+/// Resolve a whole statement's binds. Only DML carries expressions; DDL and
+/// transaction control pass through untouched.
+priv fn resolve_stmt(stmt: sqlb.parser.Stmt, binds: [sqlb.value.Value]) -> sqlb.parser.Stmt fails { ExecError } {
+    if stmt is sqlb.parser.Stmt.Insert(ins) {
+        let vals: Vec<sqlb.parser.Expr> = []
+        let i: u64 = 0
+        while i < ins.values.len() {
+            vals.push(resolve_expr(ins.values[i].clone(), binds)?)
+            i += 1
+        }
+        return .Insert(sqlb.parser.InsertStmt { table: ins.table.clone(), columns: ins.columns.clone(), values: vals })
+    }
+    if stmt is sqlb.parser.Stmt.Select(sel) {
+        let w: Option<sqlb.parser.Expr> = .None
+        if sel.where is .Some(we) {
+            w = .Some(resolve_expr(we.clone(), binds)?)
+        }
+        return .Select(sqlb.parser.SelectStmt { columns: sel.columns.clone(), table: sel.table.clone(), where: w, order: sel.order.clone(), limit: sel.limit, offset: sel.offset })
+    }
+    if stmt is sqlb.parser.Stmt.Update(upd) {
+        let sets: Vec<(str, sqlb.parser.Expr)> = []
+        let i: u64 = 0
+        while i < upd.sets.len() {
+            let (cn, ex) = upd.sets[i].clone()
+            sets.push((cn, resolve_expr(ex, binds)?))
+            i += 1
+        }
+        let w: Option<sqlb.parser.Expr> = .None
+        if upd.where is .Some(we) {
+            w = .Some(resolve_expr(we.clone(), binds)?)
+        }
+        return .Update(sqlb.parser.UpdateStmt { table: upd.table.clone(), sets: sets, where: w })
+    }
+    if stmt is sqlb.parser.Stmt.Delete(del) {
+        let w: Option<sqlb.parser.Expr> = .None
+        if del.where is .Some(we) {
+            w = .Some(resolve_expr(we.clone(), binds)?)
+        }
+        return .Delete(sqlb.parser.DeleteStmt { table: del.table.clone(), where: w })
+    }
+    return stmt.clone()
+}
+
 /// DML execution: the schema is only read (DDL is handled by the db layer,
 /// which owns the replacement), so it is borrowed — a script of N statements
 /// no longer pays N schema clones. Returns the statement's result.
-pub fn execute(mut store: sqlb.store.Store, schema: sqlb.schema.Schema, stmt: sqlb.parser.Stmt) -> StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
-    if stmt is .Insert(ins) {
+pub fn execute(mut store: sqlb.store.Store, schema: sqlb.schema.Schema, stmt: sqlb.parser.Stmt, binds: [sqlb.value.Value]) -> StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
+    // Bind resolution only when binds were supplied: a script without
+    // placeholders must not pay for the resolve walk.
+    let stmt2 = if binds.len() > 0 {
+        resolve_stmt(stmt, binds)?
+    } else {
+        stmt
+    }
+    if stmt2 is .Insert(ins) {
         let tbl = table_of(schema, ins.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_insert(mut store, tbl, ins, tixs.view_of())?
         return .Changes(n)
     }
-    if stmt is .Select(sel) {
+    if stmt2 is .Select(sel) {
         let tbl = table_of(schema, sel.table)?
         let tixs = table_tindexes(schema, tbl)?
         let r = exec_select(mut store, tbl, sel, tixs.view_of())?
         return r
     }
-    if stmt is .Update(upd) {
+    if stmt2 is .Update(upd) {
         let tbl = table_of(schema, upd.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_update(mut store, tbl, upd, tixs.view_of())?
         return .Changes(n)
     }
-    if stmt is .Delete(del) {
+    if stmt2 is .Delete(del) {
         let tbl = table_of(schema, del.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_delete(mut store, tbl, del, tixs.view_of())?

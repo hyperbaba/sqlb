@@ -1053,3 +1053,76 @@ test "DDL survives a following BEGIN/ROLLBACK" {
         sqlb.db.Db.close(move db2)?
     }
 }
+
+test "bound parameters: insert, select, update, delete through run_bound" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "bound.db")
+        let db = sqlb.db.Db.open(path)?
+        let _ = db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?
+        // The same bound text three times: the statement cache serves the
+        // second and third runs (the parse is a pure function of the text).
+        let b1: Vec<sqlb.value.Value> = [sqlb.value.Value.Int(1), sqlb.value.Value.Text("alice"), sqlb.value.Value.Int(30)]
+        db.run_bound("INSERT INTO t VALUES (?, ?, ?)", b1.view_of())?
+        let b2: Vec<sqlb.value.Value> = [sqlb.value.Value.Int(2), sqlb.value.Value.Text("bob"), sqlb.value.Value.Int(25)]
+        db.run_bound("INSERT INTO t VALUES (?, ?, ?)", b2.view_of())?
+        let b3: Vec<sqlb.value.Value> = [sqlb.value.Value.Int(3), sqlb.value.Value.Text("carol"), sqlb.value.Value.Int(35)]
+        db.run_bound("INSERT INTO t VALUES (?, ?, ?)", b3.view_of())?
+        // Bound WHERE: a range filter.
+        let r = db.run_bound("SELECT name FROM t WHERE age > ? ORDER BY id", [sqlb.value.Value.Int(26)])?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+            assert sqlb.value.value_display(rows[0][0].clone()) == "alice"
+            assert sqlb.value.value_display(rows[1][0].clone()) == "carol"
+        } else {
+            assert false
+        }
+        // Bound point lookup on the rowid alias: the resolved literal keeps
+        // the narrowing fast path, so this is a b-tree seek, not a scan.
+        let r2 = db.run_bound("SELECT name FROM t WHERE id = ?", [sqlb.value.Value.Int(2)])?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 1
+            assert sqlb.value.value_display(rows2[0][0].clone()) == "bob"
+        } else {
+            assert false
+        }
+        // Bound UPDATE: two placeholders, independent positions.
+        let ru = db.run_bound("UPDATE t SET age = ? WHERE id = ?",
+            [sqlb.value.Value.Int(31), sqlb.value.Value.Int(1)])?
+        assert ru is sqlb.exec.StmtResult.Changes(1)
+        // Bound DELETE.
+        let rd = db.run_bound("DELETE FROM t WHERE id = ?", [sqlb.value.Value.Int(3)])?
+        assert rd is sqlb.exec.StmtResult.Changes(1)
+        let r3 = db.run("SELECT * FROM t ORDER BY id")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 2
+            assert rows3[0][2] is sqlb.value.Value.Int(31)
+        } else {
+            assert false
+        }
+        // Too few binds: the resolver names what the statement needs.
+        let mm = try { db.run_bound("INSERT INTO t VALUES (?, ?, ?)", [sqlb.value.Value.Int(9)])?; false } catch {
+            sqlb.exec.ExecError.BindMismatch { needed, given } => { needed == 2 && given == 1 },
+            _ => false
+        }
+        assert mm
+        // A `?` through the unbound run() path: the lazy BindMismatch.
+        let lazy = try { db.run("SELECT * FROM t WHERE id = ?")?; false } catch {
+            sqlb.exec.ExecError.BindMismatch { needed, given } => { needed == 1 && given == 0 },
+            _ => false
+        }
+        assert lazy
+        // Binds persist their values: NULL binds to a NULL name.
+        let bn: Vec<sqlb.value.Value> = [sqlb.value.Value.Int(4), sqlb.value.Value.Null, sqlb.value.Value.Int(40)]
+        db.run_bound("INSERT INTO t VALUES (?, ?, ?)", bn.view_of())?
+        let r4 = db.run_bound("SELECT name FROM t WHERE id = ?", [sqlb.value.Value.Int(4)])?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 1
+            assert rows4[0][0] is sqlb.value.Value.Null
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}

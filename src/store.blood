@@ -78,6 +78,37 @@ pub struct Store {
     priv tx_cookie: u64
 }
 
+/// A Store that stands for "no database": every use is gated by the
+/// caller's db_ok flag (the C API's failed-open connections carry one).
+/// Nothing ever touches its fd (-1).
+pub fn Store.dead() -> Store {
+    return Store {
+        path: ""
+        raw: -1
+        page_size: DEFAULT_PAGE_SIZE
+        npages: 0
+        cache: Map.new()
+        dirty: Set.new()
+        free: []
+        fl_head: 0
+        fl_count: 0
+        fl_dirty: false
+        change_counter: 0
+        schema_cookie: 0
+        user_version: 0
+        app_id: 0
+        encoding: 1
+        tx_active: false
+        tx_npages: 0
+        tx_free: []
+        tx_fl_head: 0
+        tx_fl_count: 0
+        tx_fl_dirty: false
+        tx_counter: 0
+        tx_cookie: 0
+    }
+}
+
 priv fn put4(mut page: Vec<u8>, off: u64, v: u64) {
     page[off] = ((v >> 24) & 0xff).to_u8()
     page[off + 1] = ((v >> 16) & 0xff).to_u8()
@@ -209,8 +240,10 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.os.Libc, std.os.Fd
     }
     let raw = std.os.into_raw(move fd)
     // A hot journal (a crashed commit, or python's leftover) replays before
-    // anything reads the file: its pages are the pre-commit truth.
-    let _ = try { journal_recover(raw, size, path)?; true } catch {
+    // anything reads the file: its pages are the pre-commit truth. It also
+    // reports the post-recovery size: an empty database's crashed first
+    // commit truncates the file back to 0 bytes.
+    let size = try { journal_recover(raw, size, path)? } catch {
         e => {
             let fd = std.os.from_raw(raw)
             std.sys.Fs.close_quiet(move fd)
@@ -664,9 +697,16 @@ priv fn journal_write(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAt
     j.push_byte(0xa1)
     j.push_byte(0x63)
     j.push_byte(0xd7)
+    // The initial database size must be the ON-DISK page count: a fresh
+    // database's first commit has allocated pages in memory but written
+    // nothing, and crash recovery uses this field to roll an empty
+    // database back (s.npages would over-report the unflushed
+    // allocations — python then sees a contradictory state).
+    let disk_len = std.sys.Fs.stat(s.path)?.len
+    let initsize = disk_len / pgsz
     jpush4(mut j, 0xffffffff) // page count: -1, all content to end of file
     jpush4(mut j, nonce)
-    jpush4(mut j, s.npages) // initial size (best effort; recovery does not use it)
+    jpush4(mut j, initsize)
     jpush4(mut j, JSECT)
     jpush4(mut j, pgsz)
     while j.len() < JSECT {
@@ -714,10 +754,10 @@ priv fn journal_remove(path: str) needs { std.sys.Fs } {
 /// journal's pages are the pre-commit truth. A journal with the documented
 /// magic replays; one python wrote mid-transaction (zero magic) replays to
 /// a no-op because its db was never touched; garbage is removed.
-priv fn journal_recover(raw: i32, size: u64, path: str) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+priv fn journal_recover(raw: i32, size: u64, path: str) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
     let jpath = journal_path(path)
     if !std.sys.Fs.exists(jpath)? {
-        return
+        return size
     }
     let jraw = std.sys.Fs.read(jpath)?
     let jb = jraw.view_of()
@@ -758,13 +798,52 @@ priv fn journal_recover(raw: i32, size: u64, path: str) needs { std.sys.Fs, std.
                     }
                     off += 4 + eff + 4
                 }
+                // A replayed page 1 can still be invalid: a fresh
+                // database's first commit journals zero pages as the
+                // originals of pages that did not exist yet, so replay
+                // cannot resurrect the header. The journal's initial-size
+                // field says what was really on disk: if it was empty,
+                // the pre-commit truth is an empty file — truncate it so
+                // open() sees a fresh database instead of a zero header.
+                let initsize = get4(jb, 16)
+                if initsize == 0 {
+                    let probe: Vec<u8> = Vec.filled(16, 0)
+                    let hn = std.os.FdAtSys.pread(raw, mut probe, 0)?
+                    let valid = hn.to_u64() >= 16
+                    if valid {
+                        let mi: u64 = 0
+                        while mi < 16 {
+                            if probe[mi] != MAGIC[mi] {
+                                valid = false
+                            }
+                            mi += 1
+                        }
+                    }
+                    if !valid {
+                        // truncate fails -> the recovery fails; the Fd is
+                        // linear, so both paths must consume it.
+                        let fd2 = std.os.from_raw(raw)
+                        let ok = try { std.sys.Fs.truncate(fd2, 0)?; true } catch {
+                            e => {
+                                let raw2 = std.os.into_raw(move fd2)
+                                let _ = raw2
+                                fail e
+                            }
+                        }
+                        let raw2 = std.os.into_raw(move fd2)
+                        let _ = raw2
+                        let _ = ok
+                        journal_remove(path)
+                        return 0
+                    }
+                }
             }
         }
     }
     // The journal is spent either way: a replayed one is now redundant, an
     // unusable one is garbage the next commit overwrites.
     journal_remove(path)
-    return
+    return size
 }
 
 /// Flush dirty pages, rebuild the freelist chain when it changed, and

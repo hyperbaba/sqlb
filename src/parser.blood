@@ -37,6 +37,10 @@ pub enum CmpOp {
 @derive(Eq)
 pub enum Expr {
     Literal(sqlb.value.Value)
+    /// A `?` bind parameter: the index (0-based, in order of appearance)
+    /// into the executor's binds vector. Resolved to a Literal before
+    /// execution, so every narrowing/affinity path sees a literal.
+    Placeholder(u64)
     Column(str)
     Not(Expr)
     And(Expr, Expr)
@@ -167,6 +171,9 @@ pub enum Stmt {
 priv struct P {
     toks: Vec<sqlb.lexer.Tok>
     pos: u64
+    /// Placeholder counter: the next `?` gets this index (0-based, in
+    /// order of appearance across the parsed text).
+    nph: u64
 }
 
 priv fn kw_eq(found: str, kw: str) -> bool {
@@ -378,6 +385,18 @@ priv fn P.parse_operand(mut p: P) -> Expr fails { ParseError } {
     if t is .Blob(b) {
         p.pos += 1
         return .Literal(.Blob(b.clone()))
+    }
+    if t is .Punct(63) {
+        // `?` — a bind parameter (the lexer emits it as punctuation).
+        // There is no arithmetic in the v1 grammar, so a signed `?`
+        // (-? / +?) has nothing to fold the sign into: reject it.
+        if neg {
+            fail ParseError.Unexpected { found: "'?'" }
+        }
+        p.pos += 1
+        let idx = p.nph
+        p.nph += 1
+        return .Placeholder(idx)
     }
     if t is .Name(s) {
         p.pos += 1
@@ -1076,7 +1095,7 @@ pub fn parse_sql(sql: [u8]) -> Vec<Stmt> fails { ParseError } {
         e => fail ParseError.Unexpected { found: lex_desc(e) }
     }
     let out: Vec<Stmt> = []
-    let q = P { toks: toks, pos: 0 }
+    let q = P { toks: toks, pos: 0, nph: 0 }
     loop {
         while q.accept_punct(';') {
         }

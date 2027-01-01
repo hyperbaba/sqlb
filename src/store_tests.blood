@@ -355,3 +355,98 @@ test "the rollback journal: lifecycle and hot-journal replay" {
         sqlb.store.Store.close(move s4)?
     }
 }
+
+test "a crashed fresh-database commit recovers to an empty database" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "jr2.db")
+        let jpath = "${path}-journal"
+        // The aftermath of a crashed FIRST commit on a fresh database:
+        // page 2 landed, page 1 tore to zeros, and the journal holds the
+        // zero originals (a page that did not exist journals as zeros)
+        // with initial size 0. Replay alone cannot resurrect the header —
+        // recovery must roll the file back to empty, the way python does.
+        let db_bytes: Vec<u8> = Vec.filled(8192, 0)
+        std.sys.Fs.write(path, db_bytes)?
+        let j = std.bytes.Bytes.new()
+        j.push_byte(0xd9)
+        j.push_byte(0xd5)
+        j.push_byte(0x05)
+        j.push_byte(0xf9)
+        j.push_byte(0x20)
+        j.push_byte(0xa1)
+        j.push_byte(0x63)
+        j.push_byte(0xd7)
+        let f: u64 = 0xffffffff
+        let fi: u64 = 0
+        while fi < 4 {
+            j.push_byte(((f >> (24 - fi * 8)) & 0xff).to_u8())
+            fi += 1
+        }
+        let nonce: u64 = 0x12345678
+        let ni: u64 = 0
+        while ni < 4 {
+            j.push_byte(((nonce >> (24 - ni * 8)) & 0xff).to_u8())
+            ni += 1
+        }
+        // initial size: 0 — the field that makes this recovery possible
+        let zi: u64 = 0
+        while zi < 4 {
+            j.push_byte(0)
+            zi += 1
+        }
+        // sector size 512, page size 4096
+        let sec: Vec<u64> = [0, 0, 2, 0]
+        let si: u64 = 0
+        while si < 4 {
+            j.push_byte(sec[si].to_u8())
+            si += 1
+        }
+        let ps: Vec<u64> = [0, 0, 16, 0]
+        let pi: u64 = 0
+        while pi < 4 {
+            j.push_byte(ps[pi].to_u8())
+            pi += 1
+        }
+        while j.len() < 512 {
+            j.push_byte(0)
+        }
+        // Two records (pages 1 and 2): zero page + checksum. A zero
+        // page's checksum is just the nonce (every sampled byte is 0).
+        let p: u64 = 1
+        while p <= 2 {
+            j.push_byte(((p >> 24) & 0xff).to_u8())
+            j.push_byte(((p >> 16) & 0xff).to_u8())
+            j.push_byte(((p >> 8) & 0xff).to_u8())
+            j.push_byte((p & 0xff).to_u8())
+            let zz: u64 = 0
+            while zz < 4096 {
+                j.push_byte(0)
+                zz += 1
+            }
+            j.push_byte(0x12)
+            j.push_byte(0x34)
+            j.push_byte(0x56)
+            j.push_byte(0x78)
+            p += 1
+        }
+        std.sys.Fs.write(jpath, j.into_vec())?
+        // Open: the empty-database rollback runs, the journal is consumed.
+        let s = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.npages(s) == 0
+        assert !std.sys.Fs.exists(jpath)?
+        // The recovered file is a normal fresh database: writable.
+        let pg = sqlb.store.Store.alloc_page(mut s)
+        assert pg == 1
+        let page = sqlb.store.Store.read_page(mut s, 1)?
+        page[100] = 0x5a
+        sqlb.store.Store.write_page(mut s, 1, move page)?
+        sqlb.store.Store.commit(mut s)?
+        sqlb.store.Store.close(move s)?
+        let s2 = sqlb.store.Store.open(path)?
+        let p2 = sqlb.store.Store.read_page(mut s2, 1)?
+        assert p2[100] == 0x5a
+        sqlb.store.Store.close(move s2)?
+    }
+}

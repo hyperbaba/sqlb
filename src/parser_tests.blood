@@ -303,3 +303,40 @@ test "create table acceptance: python-written schema shapes" {
         fail ParseError.Unexpected { found: "not a create table" }
     }
 }
+
+test "the ? bind parameter parses in values, where and set positions" {
+    let s = parse_one("INSERT INTO t VALUES (?, 5, ?)")?
+    assert s == .Insert(InsertStmt {
+        table: "t",
+        columns: [],
+        values: [.Placeholder(0), iv(5), .Placeholder(1)],
+    })
+    let s2 = parse_one("SELECT * FROM t WHERE a = ? AND b < ?")?
+    assert s2 == .Select(SelectStmt {
+        columns: [.Star],
+        table: "t",
+        where: .Some(.And(.Cmp(.Eq, .Column("a"), .Placeholder(0)), .Cmp(.Lt, .Column("b"), .Placeholder(1)))),
+        order: .None,
+        limit: .None,
+        offset: .None,
+    })
+    let s3 = parse_one("UPDATE t SET x = ? WHERE y = ?")?
+    assert s3 == .Update(UpdateStmt {
+        table: "t",
+        sets: [("x", .Placeholder(0))],
+        where: .Some(.Cmp(.Eq, .Column("y"), .Placeholder(1))),
+    })
+    let s4 = parse_one("DELETE FROM t WHERE id = ?")?
+    assert s4 == .Delete(DeleteStmt {
+        table: "t",
+        where: .Some(.Cmp(.Eq, .Column("id"), .Placeholder(0))),
+    })
+}
+
+test "a signed ? is rejected, and ? where an operand cannot be is a syntax error" {
+    // -? / +? have no arithmetic to fold the sign into.
+    let r1: Option<Stmt> = try { .Some(parse_one("SELECT * FROM t WHERE a = -?")?) } catch { _ => .None }
+    assert r1 is .None
+    let r2: Option<Stmt> = try { .Some(parse_one("SELECT ? + 1 FROM t")?) } catch { _ => .None }
+    assert r2 is .None
+}
