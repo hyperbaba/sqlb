@@ -1,0 +1,204 @@
+namespace sqlb.server
+
+// Server mode: a long-lived process that keeps a database open and serves
+// SQL over a socket, so repeated queries pay no process start. The measured
+// floor this removes: a one-shot CLI invocation spends ~0.5 ms starting
+// before it reads a byte of SQL — 64% of a short indexed-range query. A
+// client holds one connection and pays only round-trip + engine per
+// statement.
+//
+// Protocol (text, line-oriented — the CLI's output format on a socket):
+//   - The client writes SQL. A statement is complete at a top-level ';'
+//     outside quotes/comments (the REPL's scanner); statements may span
+//     lines, and empty statements are skipped.
+//   - Every statement is answered, in order, with:
+//       ROWS <n>\n    followed by n lines, values '|' separated (CLI list
+//                     mode: NULL empty, blobs as x'..')
+//       OK\n          the statement succeeded with no rows (BEGIN, COMMIT,
+//                     ROLLBACK, DDL)
+//       CHANGED <n>\n the statement was DML affecting n rows
+//       ERR <text>\n  the statement failed; <text> is the CLI's error line
+//   - A client that pipelines N statements gets N answers, in order; an
+//     error answers just its own statement and the connection lives on.
+//   - When the client closes, a pending unterminated statement still runs
+//     (the REPL's Ctrl-D semantics), then the server closes.
+//   - Values containing newlines go out raw: line framing assumes clean
+//     data, exactly like the CLI's line mode.
+//
+// Each connection opens its own Db, so a second connection never inherits
+// the first one's uncommitted transaction — and a connection that died
+// mid-write leaves its journal for the next open to roll back. Serving is
+// one connection at a time (v1): the rollback journal has no cross-process
+// locking yet, so concurrent writers would collide regardless.
+
+/// Read size per recv: a statement is small, but a pipelined batch is one
+/// read away; 64 KiB keeps syscalls amortized without hoarding.
+priv const READ_MAX: u64 = 65536
+
+/// Append one statement's answer (status line + rows) to the buffer;
+/// returns how many answers were appended (an ERR is one).
+priv fn push_result(r: sqlb.exec.StmtResult, mut out: std.bytes.Bytes) -> u64 {
+    if r is sqlb.exec.StmtResult.Rows(_, rows) {
+        out.push_str("ROWS ")
+        out.push_u64(rows.len())
+        out.push_str("\n")
+        sqlb.db.push_rows(r, mut out)
+        return 1
+    }
+    if r is sqlb.exec.StmtResult.Changes(n) {
+        out.push_str("CHANGED ")
+        out.push_u64(n)
+        out.push_str("\n")
+        return 1
+    }
+    if r is sqlb.exec.StmtResult.Done {
+        out.push_str("OK\n")
+    }
+    return 1
+}
+
+/// Run one statement text and append its answer to the buffer. Statement
+/// errors are answers (ERR lines), never failures — only the write itself
+/// can fail. Returns the number of answers appended. The caller flushes:
+/// once per read batch, so a pipelined batch leaves with one write while a
+/// request-response client (one statement per read) still gets its answer
+/// immediately.
+priv fn serve_stmt(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    let n: u64 = 0
+    let r = db.try_run(text)
+    if r is .Err(msg) {
+        out.push_str("ERR ")
+        out.push_str(msg)
+        out.push_str("\n")
+        n = 1
+    }
+    if r is .Ok(results) {
+        let i: u64 = 0
+        while i < results.len() {
+            n += push_result(results[i], mut out)
+            i += 1
+        }
+    }
+    return n
+}
+
+/// Answers may not exceed this between flushes: a read batch of tiny
+/// statements flushes at its end, but a batch of huge SELECTs is capped
+/// here so one read cannot grow the buffer without bound.
+priv const FLUSH_AFTER: u64 = 1048576
+
+/// Feed one input line to the statement accumulator (the REPL's rules): an
+/// empty accumulator plus a complete line runs at once; otherwise the line
+/// joins `pending` until a top-level ';' completes it. Returns the number
+/// of statements run (0 when the line only accumulated).
+priv fn feed_line(mut db: sqlb.db.Db, line: str, mut pending: str, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    if pending.is_empty() && sqlb.db.stmt_complete(line) {
+        return serve_stmt(mut db, line, mut out)
+    }
+    pending.push(line)
+    pending.push("\n")
+    if sqlb.db.stmt_complete(pending) {
+        let n = serve_stmt(mut db, pending, mut out)
+        pending = ""
+        return n
+    }
+    return 0
+}
+
+/// Send the answer buffer and clear it.
+priv fn flush_out(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if !out.is_empty() {
+        std.sys.Net.send(fd, out.view_of())?
+        out.clear()
+    }
+}
+
+/// Serve one connection to completion: read statements, run them, answer.
+/// Returns the number of statements served. I/O errors end the connection
+/// (the caller decides what they cost); the client closing ends it quietly.
+pub fn serve_conn(mut db: sqlb.db.Db, fd: std.os.Fd) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Net } fails { std.sys.IoError } {
+    let inbox = std.bytes.Bytes.with_capacity(READ_MAX)
+    let out = std.bytes.Bytes.new()
+    let pending: str = ""
+    let served: u64 = 0
+    let done = false
+    while !done {
+        let n = std.sys.Net.recv_upto(fd, mut inbox, READ_MAX)?
+        if n == 0 {
+            // The peer closed. Bytes left without a newline are a final
+            // unterminated line, and a pending statement still runs (the
+            // REPL's Ctrl-D semantics).
+            if !inbox.is_empty() {
+                let line = std.text.from_utf8_lossy(inbox.view_of())
+                inbox.clear()
+                served += feed_line(mut db, line, mut pending, mut out)
+            }
+            if !pending.trim().is_empty() {
+                served += serve_stmt(mut db, pending, mut out)
+                pending = ""
+            }
+            flush_out(fd, mut out)?
+            done = true
+        } else {
+            // Answer every whole line in this read; keep the partial tail.
+            let total = inbox.len()
+            let at: u64 = 0
+            while at < total {
+                let nl = std.bytes.find_byte(inbox, at, total, '\n')
+                if nl == total {
+                    break
+                }
+                let line = std.text.from_utf8_lossy(inbox.view_range(at, nl))
+                at = nl + 1
+                served += feed_line(mut db, line, mut pending, mut out)
+                if out.len() >= FLUSH_AFTER {
+                    flush_out(fd, mut out)?
+                }
+            }
+            inbox.consume(at)
+            flush_out(fd, mut out)?
+        }
+    }
+    return served
+}
+
+/// Bind `addr`, announce, and serve connections until the process is killed:
+/// one connection at a time, each with its own Db opened from `path`. A
+/// connection's I/O errors drop only that connection; the listener persists.
+pub fn serve(path: str, addr: std.sys.SocketAddr) needs { std.sys.Net, std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("sqlb: serving ${path} on ${addr.text()}")
+    loop {
+        let client = std.sys.Net.accept(listener)?
+        // Force blocking semantics: a reactor-style service may hand out a
+        // non-blocking socket, where recv's 0 also means "nothing right
+        // now" — which serve_conn would mistake for the peer's EOF. Blocking
+        // makes 0 mean EOF, full stop.
+        let _blocking: u64 = try { std.sys.Net.set_nonblocking(client, false)?; 1 } catch { _ => 0 }
+        // Nagle off: request-answer pairs and pipelined batches both want
+        // the bytes out now. Best effort — a failure here is not fatal.
+        let _nodelay: u64 = try { std.os.set_option(client, std.os.SOL_SOCKET, std.os.TCP_NODELAY, 1)?; 1 } catch { _ => 0 }
+        match sqlb.db.Db.open_friendly(path) {
+            .Err(msg) => {
+                // The database itself is unusable: answer the error on this
+                // connection (a client that just connected reads it first)
+                // and drop the connection.
+                let eb = std.bytes.Bytes.new()
+                eb.push_str("ERR ")
+                eb.push_str(msg)
+                eb.push_str("\n")
+                let sent: u64 = try { std.sys.Net.send(client, eb.view_of())?; 1 } catch { _ => 0 }
+                if sent == 0 {
+                    // The client is already gone; nothing to answer.
+                }
+                std.sys.Net.close_quiet(move client)
+            }
+            .Ok(db) => {
+                let _ = serve_conn(mut db, client) catch { _ => 0 }
+                std.sys.Net.close_quiet(move client)
+                sqlb.db.Db.close(move db)?
+            }
+        }
+    }
+}

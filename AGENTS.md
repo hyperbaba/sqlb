@@ -56,9 +56,26 @@ sqlb project notes:
   (best-of-N each), which cancels the 2-6x machine drift that makes
   sequential ratios lie (both sides must move together for a ratio to hold).
 - Crash recovery: `./scripts/test-crash.sh` runs tests/crash_battery.py
-  (kill -9 sqlb mid-run → CPython sqlite3 must recover) and
-  tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover).
-  The rollback journal is SQLite delete-mode format, cross-compatible both
-  directions; recovery happens in `Store.open` before the header is read.
+  (kill -9 sqlb mid-run → CPython sqlite3 must recover),
+  tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover) and
+  tests/server_crash_battery.py (kill -9 the SERVER mid-run → CLI, python
+  and a fresh server connection must all recover). The rollback journal is
+  SQLite delete-mode format, cross-compatible both directions; recovery
+  happens in `Store.open` before the header is read.
 - Machine noise is large (load swings absolute times 2-6x); trust ratios and
   best-of-N, and measure with python subprocess timing rather than shell `date`.
+- Server mode (`sqlb serve`, src/server.blood): `std.sys.Net` is the socket
+  service — `Net.listen/accept/send/recv_upto/set_nonblocking`, all
+  `fails { std.sys.IoError }`. Traps learned building it: (1) an accepted
+  socket may come back NON-blocking — `recv_upto` then returns 0 for
+  "nothing right now", which a read loop misreads as EOF; force blocking
+  (`Net.set_nonblocking(fd, false)`) so 0 means EOF, full stop. (2) Flush
+  answers per drained READ BATCH, not per statement: a pipelined batch of
+  20k statements left with 20k send syscalls (insert-txn 3.84x); one flush
+  per read (~15 syscalls) + a chunked client reader made it 1.21x, and the
+  client's per-line `split` of a shrinking buffer was quadratic. (3) A
+  statement without a top-level ';' waits for its terminator (REPL
+  semantics) — a bench client that forgot the ';' deadlocked against a
+  server that was behaving correctly. (4) `try f() catch {..}` (no braces)
+  is refused when f's failure should reach the catch — write `f() catch`
+  or `try { f()? } catch`. (5) A literal `$` in a string is `$$`, not `\$`.

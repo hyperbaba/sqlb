@@ -38,10 +38,20 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 Quiet-window runs, best-of-5; the SQLite side of write workloads is timed
 through its commit. Full best/median tables, the durability matrix, the
-library-mode (C API) lane and per-workload analysis in
-[bench/RESULTS.md](bench/RESULTS.md).
+library-mode (C API) lane, the server-mode lane and per-workload analysis
+in [bench/RESULTS.md](bench/RESULTS.md).
 ‡ Floor-bound: index-range's engine work is ~0.3 ms — the rest is process
-start + parse (~0.5 ms), which a long-lived process would eliminate.
+start + parse (~0.5 ms). `sqlb serve` (below) removes exactly that floor:
+the same query measures **1.20x** on a held connection.
+
+**Server mode** (`bench/server_bench.py`, `sqlb serve`): a long-lived
+process answering SQL over a socket. The floor-bound rows are fixed —
+index-range 3.52x → **1.20x**, open+query 14.24x → ~1-2x — and the wins
+survive the wire (scan **0.64x**, autocommit **0.74x**, delete-all
+**0.72x**, index-update **0.93x**). Probe batches that pipeline beat
+pysqlite outright (point-lookup **0.48x**); request-response clients pay
+~35-40 µs of round trip per statement, which is the honest number for a
+naive client.
 
 **sqlb beats the SQLite C library through its Python client on six of
 eleven workloads and matches three more within window noise** — rowid
@@ -68,7 +78,10 @@ then the dirty pages and the patched page-1 header go to the database file
 journal that replays on the next open — by sqlb **or** by CPython's
 `sqlite3` (verified in both directions with `kill -9` batteries: every
 crashed run recovers to `integrity_check` ok). Rollback needs no journal —
-delete mode never touches the db file mid-transaction.
+delete mode never touches the db file mid-transaction. `sqlb serve`
+inherits the same story: a server killed mid-write leaves its journal for
+the next open — CLI, python, or a fresh server connection — to roll back
+(`tests/server_crash_battery.py`).
 
 The cost is one extra file write + fsync per commit (~3.5 ms on the test
 disk): commit-dominated workloads now sit at parity with journal-ON
@@ -113,8 +126,9 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain.
 ```sh
 blood build        # produces ./sqlb
 scripts/pgo.sh     # optional: profile-guided build, ~10% faster writes
-blood test         # 112 tests
+blood test         # 120 tests
 python3 bench/bench.py --runs 5 --rows 20000   # reproduce the benchmarks
+python3 bench/server_bench.py --runs 3         # the server-mode lane
 scripts/test-capi.sh   # build the shared library + run the C API test
 ```
 
@@ -122,6 +136,7 @@ scripts/test-capi.sh   # build the shared library + run the C API test
 ./sqlb <database> "<sql>"       # run statements, print results
 ./sqlb <database>               # interactive REPL
 ./sqlb <database> < script.sql  # run a script from stdin
+./sqlb serve <database> --port N   # serve over TCP (default 127.0.0.1:17828)
 ```
 
 Output matches the sqlite3 shell's default list mode: one row per line,
@@ -137,6 +152,27 @@ UPDATE t SET age = 31 WHERE name = 'alice';
 DELETE FROM t WHERE age > 30;
 BEGIN; INSERT INTO t VALUES (3, 'carol', 35); COMMIT;    -- ROLLBACK also works
 ```
+
+## Server mode
+
+`sqlb serve <database>` keeps the database open and answers SQL over TCP,
+so repeated queries pay no process start (a one-shot CLI invocation spends
+~0.5 ms starting — 64% of a short indexed query):
+
+```sh
+./sqlb serve my.db --port 17828 &
+```
+
+The protocol is text and line-oriented: send statements terminated by `;`
+(a statement may span lines; incomplete statements wait, like the REPL).
+Every statement is answered, in order, with `ROWS <n>` followed by n lines
+(same `|`-separated list mode as the CLI), `OK`, `CHANGED <n>`, or
+`ERR <text>`. Batching is supported: write N statements, read N answers.
+Each connection gets its own database state (its own transaction), and a
+connection killed mid-write leaves its journal for the next open to roll
+back — the same crash story as the CLI. Serving is one connection at a
+time (v1). See `src/server.blood` for the protocol details and
+`bench/server_bench.py` for the measured lane.
 
 ## C API (shared library)
 

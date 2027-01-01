@@ -19,8 +19,8 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/tokenize.c` | `src/lexer.blood` | SQL tokenizer |
 | `src/parse.y` (LALR) | `src/parser.blood` | Hand-written recursive-descent parser (Blood has no grammar generator; the AST is the same shape parse.y produces) |
 | `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs. Unsorted SELECTs (and rowid-alias ORDER BY) stream: `record.decode_row` builds each row as one exact-size Vec and `SELECT *` moves it into the output — no per-row intermediate Vecs (RESULTS entry 21) |
-| `src/main.c`, `src/shell.c` | `main.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages |
-| `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_bound / run_script / close + a statement cache on the bound path (text -> parsed statements), statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs, prepare/bind/step |
+| `src/main.c`, `src/shell.c` | `main.blood`, `src/server.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages. `sqlb serve` (server.blood): a line-protocol TCP server — statements complete at a top-level ';', answers are `ROWS <n>` + lines / `OK` / `CHANGED <n>` / `ERR <text>` in the CLI's own wording; one connection at a time, each with its own Db (own transaction; a killed connection's journal rolls back on the next open); answers flush per drained read batch, so pipelined batches leave in a few writes while request-response stays immediate |
+| `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_bound / run_script / close + a statement cache on the bound path (text -> parsed statements), statement splitting (quote- and comment-aware), autocommit + transaction control, and the friendly surface the CLI and the server share (`open_friendly` / `try_run` -> one-line error text, `push_rows` -> list-mode formatting). DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs, prepare/bind/step |
 
 ## B-tree design (sqlb's balance, vs SQLite's)
 
@@ -387,3 +387,11 @@ is the last engine-level gap — the library-mode lane measures it without
 parse to hide behind (1.46x on prepared inserts); index-range is at the
 per-process floor (engine work ~0.3 ms). sqlb's process starts in ~0.5 ms
 versus 9–19 ms for a Python invocation.
+
+The server-mode lane (`bench/server_bench.py`, `sqlb serve`) removes that
+floor: a long-lived process on a held connection measures index-range at
+1.20x (vs 3.52x as a CLI), open+query at ~1-2x (vs 14x), keeps the wins
+on the wire (scan 0.64x, autocommit 0.74x, delete-all 0.72x,
+index-update 0.93x), and pipelined probe batches beat pysqlite outright
+(point-lookup 0.48x) — while request-response clients pay ~35-40 µs of
+round trip per statement, the honest naive-client number.

@@ -44,7 +44,8 @@ of process start for the same round trip. The ratio is meaningless as an
 engine comparison — sqlb's whole workload (start + open + parse + query)
 completes in well under a millisecond.
 ‡ index-range is process-start + parse floor (~0.5 ms of the 0.8 ms), not
-engine work.
+engine work — the server-mode lane measures the same query at 1.20x (see
+below).
 
 ## Where the wins are
 
@@ -172,6 +173,57 @@ are out of scope (see ARCHITECTURE.md → Deviations).
   paid three). Index descents are binary-searched, so even pathological
   same-key bulk inserts are linear.
 - **open+query** — see the footnote.
+
+## Server mode — the process-floor lane (bench/server_bench.py)
+
+`sqlb serve <db> --port N` keeps the database open and answers SQL over a
+socket (protocol: send statements terminated by `;`; answers are
+`ROWS <n>` + n lines in the CLI's list mode, `OK`, `CHANGED <n>`, or
+`ERR <text>`). A client holds one connection, so repeated queries pay no
+process start — the ~0.5 ms floor that dominated index-range (3.52x) and
+open+query (14.24x) in the CLI table is gone. Same workloads, same seeds,
+same probes as the CLI table; the sqlb side includes a fresh connection
+per run (the server opens the Db per connection), pysqlite is in-process.
+Bulk rows pipeline (write the batch, read the answers); the rest are one
+statement per round trip — the honest cost of a naive client.
+
+| workload | sqlb best (ms) | sqlite best (ms) | sqlb/sqlite | CLI table |
+|---|---|---|---|---|
+| index-range | 0.39 | 0.32 | **1.20x** | 3.52x‡ |
+| scan | 7.0 | 10.9 | **0.64x** | 0.67x |
+| point-lookup (req/resp) | 7.7 | 2.3 | 3.41x | 0.59x |
+| point-lookup (pipelined) | 1.1 | 2.3 | **0.48x** | — |
+| index-point (req/resp) | 13.2 | 5.7 | 2.33x | 1.19x |
+| index-point (pipelined) | 7.2 | 5.7 | 1.27x | — |
+| insert-txn (pipelined) | 65.7 | 54.4 | 1.21x | 1.07x |
+| insert-autocommit | 10563 | 14367 | **0.74x** | 0.74x |
+| update-all | 14.1 | 13.1 | 1.08x | 1.07x |
+| delete-all | 7.6 | 10.7 | **0.72x** | 0.83x |
+| index-update | 23.3 | 25.1 | **0.93x** | 0.97x |
+| index-insert | 32.9 | 31.5 | 1.04x | 1.03x |
+| connect+query | 0.23 | 0.11 | 2.12x* | 14.24x* |
+
+\* Single-shot rows move with window noise: connect+query read 0.87x /
+1.63x / 2.12x across three runs.
+
+Reading of the lane:
+
+- The floor-bound rows are fixed: index-range 3.52x → 1.20x (the residual
+  is the interpreted engine plus one round trip), open+query 14.24x →
+  ~1-2x. The decomposition was right: the floor, not the engine, was the
+  row.
+- Wins survive the trip through a socket: scan 0.64x (format-and-ship is
+  still cheaper than pysqlite's tuple build), autocommit 0.74x,
+  delete-all 0.72x, index-update 0.93x.
+- Per-statement RPC costs ~35-40 µs round trip: the request-response probe
+  rows (point-lookup 3.41x, index-point 2.33x) pay it 200 times.
+  Pipelining — one write, one read burst — removes it: point-lookup 0.48x
+  (faster than pysqlite's 200 FFI calls), index-point 1.27x. Client
+  discipline is the whole difference.
+- What the server does not fix: the write-heavy rows keep the same
+  interpreted-engine gap the CLI table shows (insert-txn 1.21x); the wire
+  adds a little (answers are formatted and shipped; a pipelined batch is
+  one send per drained read, not per statement).
 
 ## Optimizations that got here (baseline → now)
 
@@ -429,6 +481,45 @@ single dominant term left on the write path.
       the suite; index-point's residual is interpreted b-tree/decode cost
       per fetch, not allocation.
 
+22. **Server mode — `sqlb serve`, the process-floor lane** (the menu item
+    the index-range decomposition pointed at: ~64% of its 3.5x was process
+    start, not engine):
+    - `src/server.blood`: a line-protocol TCP server. Statements complete
+      at a top-level ';' (the REPL's scanner); answers are `ROWS <n>` + n
+      lines (the CLI's list-mode formatting), `OK`, `CHANGED <n>`, or
+      `ERR <text>` (the CLI's error wording — `Db.try_run` /
+      `Db.open_friendly` / `push_rows` in db.blood are now the single
+      source of truth for user-facing text, shared with the CLI; the CLI
+      cross-check compares server answers against CLI stdout/stderr/exit
+      codes and they match on every statement class).
+    - One connection at a time, each with its own Db: a second connection
+      never inherits an uncommitted first one, and a connection killed
+      mid-write leaves its journal for the next open to roll back
+      (tests/server_crash_battery.py, wired into scripts/test-crash.sh:
+      0 failures; hot journals recovered by the CLI, by python, and by a
+      fresh server connection alike).
+    - The two traps the protocol work flushed out:
+      - The accepted socket must be forced blocking
+        (`Net.set_nonblocking(client, false)`): a reactor-style service may
+        hand out a non-blocking socket where recv's 0 also means "nothing
+        right now" — serve_conn read that as the peer's EOF. (The other
+        half of that mystery was a test client that forgot the ';': an
+        incomplete statement waits for its terminator, exactly like the
+        REPL — the server was right.)
+      - Answers flush per READ BATCH, not per statement: a pipelined batch
+        of 20k INSERTs left with one send syscall per statement
+        (insert-txn 3.84x); one flush per drained read (~15 syscalls) plus
+        a chunked client reader (per-line splitting of a shrinking buffer
+        was quadratic) brought it to 1.21x, and scan 2.42x → 0.64x.
+        Request-response latency is unchanged: one statement per read
+        still flushes immediately.
+    - Results (bench/server_bench.py, table above): index-range 3.52x →
+      1.20x, open+query 14.24x → ~1-2x, scan 0.64x, autocommit 0.74x,
+      delete-all 0.72x, index-update 0.93x; pipelined probe batches beat
+      pysqlite outright (point-lookup 0.48x). Request-response probe rows
+      pay ~35-40 µs of round trip per statement — the option to pipeline
+      is the whole difference.
+
 ## Fairness notes
 
 - The SQLite side of insert-autocommit/scan/lookup pays CPython FFI per
@@ -470,8 +561,11 @@ parity (the journal equalized the commit-dominated rows). What is left:
    distinct text (parse ~0.5 µs + interpreted execution of a ~2.1 µs
    INSERT) — a compiled plan that skips both is the largest single lever
    left on the write path.
-3. **Long-lived process / server mode** — open+query and every per-process
-   floor (index-range's ~0.5 ms of start+parse).
+3. ~~**Long-lived process / server mode**~~ — **done (entry 22)**:
+   `sqlb serve` removes the process floor (index-range 3.52x → 1.20x,
+   open+query 14.24x → ~1-2x, scan 0.64x). What remains in that lane is
+   per-statement round-trip cost (pipelining removes it: point-lookup
+   0.48x) and the engine gap itself (items 1-2).
 4. **WAL** — the rollback journal (entry 19) closed crash-rollback
    durability; WAL would add concurrent readers (readers never block the
    writer) and fold the per-commit journal cycle into one append +

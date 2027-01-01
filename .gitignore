@@ -10,4 +10,5 @@
 /sqlb.*
 /bench/work/
 /bench/capi-work/
+/bench/srv-work/
 /scripts/pgo-work/

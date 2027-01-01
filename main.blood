@@ -7,6 +7,9 @@ namespace sqlb
 //   sqlb <database>            interactive REPL: statements end at a
 //                              top-level ';' (quotes and comments aware),
 //                              Ctrl-D exits.
+//   sqlb serve <database>      serve the database over TCP (--port, --host):
+//                              one connection at a time, every query answered
+//                              without a process start (src/server.blood).
 //
 // Output matches the shell's default list mode: one row per line, values
 // separated by '|', NULL empty. DML prints nothing (use SELECT to see
@@ -16,7 +19,7 @@ namespace sqlb
 // explicit close: a BEGIN ... without COMMIT at REPL exit is rolled back,
 // exactly like the shell.
 
-const USAGE: str = "usage: sqlb <database> [<sql>...]\n  run <sql> against <database> and print results;\n  with no <sql>, start an interactive prompt.\n"
+const USAGE: str = "usage: sqlb <database> [<sql>...]\n  run <sql> against <database> and print results;\n  with no <sql>, start an interactive prompt.\n\n  sqlb serve <database> [--port N] [--host ADDR]\n  serve <database> over TCP (default 127.0.0.1:17828): one connection\n  at a time, each query answered without a process start. Protocol:\n  send SQL terminated by ';'; answers are ROWS <n> + <n> lines, OK,\n  CHANGED <n>, or ERR <text>.\n"
 
 priv fn err_out(msg: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Error: ${msg}")
@@ -44,95 +47,36 @@ priv fn stdin_is_tty() -> bool needs { std.sys.Fs } {
     return true
 }
 
-/// Append one statement's result to the output buffer: rows one per
-/// line, '|' separated, NULL empty, blobs as x'..'. Changes/Done append
-/// nothing, like the shell.
-priv fn print_result(r: sqlb.exec.StmtResult, mut out: std.bytes.Bytes) {
-    if r is sqlb.exec.StmtResult.Rows(_, rows) {
-        let i: u64 = 0
-        while i < rows.len() {
-            let j: u64 = 0
-            while j < rows[i].len() {
-                if j > 0 {
-                    out.push_str("|")
-                }
-                sqlb.value.value_push_into(rows[i][j], mut out)
-                j += 1
-            }
-            out.push_str("\n")
-            i += 1
-        }
-    }
-}
-
 /// Open the database, turning the errors a user can actually cause into
 /// friendly messages. Returns None (having printed why) when the file
 /// cannot be opened.
 priv fn open_db(path: str) -> Option<sqlb.db.Db> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
-    try { Option.Some(sqlb.db.Db.open(path)?) } catch {
-        sqlb.store.StoreError.NotADatabase => { err_out("file is not a database: ${path}"); Option.None },
-        sqlb.store.StoreError.Corrupted { what } => { err_out("database corrupted: ${what}"); Option.None },
-        sqlb.store.StoreError.BadPageSize { size } => { err_out("bad page size: ${size}"); Option.None },
-        sqlb.store.StoreError.BadEncoding { enc } => { err_out("bad text encoding: ${enc}"); Option.None },
-        sqlb.store.StoreError.WalUnsupported { version } => { err_out("WAL mode not supported (version ${version})"); Option.None },
-        sqlb.parser.ParseError.Unexpected { found } => { err_out("schema parse error near ${found}"); Option.None },
-        sqlb.parser.ParseError.Eof => { err_out("schema parse error: unexpected end of input"); Option.None },
-        sqlb.parser.ParseError.Unsupported { what } => { err_out("unsupported schema: ${what}"); Option.None },
-        sqlb.schema.SchemaError.Malformed { what } => { err_out("malformed schema: ${what}"); Option.None },
-        sqlb.schema.SchemaError.TableExists { name } => { err_out("table ${name} already exists"); Option.None },
-        sqlb.schema.SchemaError.NoSuchTable { name } => { err_out("no such table: ${name}"); Option.None },
-        sqlb.schema.SchemaError.IndexExists { name } => { err_out("index ${name} already exists"); Option.None },
-        sqlb.schema.SchemaError.NoSuchIndex { name } => { err_out("no such index: ${name}"); Option.None },
-        sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); Option.None },
-        sqlb.schema.SchemaError.Unsupported { what } => { err_out("unsupported schema: ${what}"); Option.None },
-        _ => { err_out("cannot open database"); Option.None }
+    let r = sqlb.db.Db.open_friendly(path)
+    if r is .Err(msg) {
+        err_out(msg)
+        return Option.None
     }
+    if r is .Ok(db) {
+        return Option.Some(db)
+    }
+    return Option.None
 }
 
 /// Run one script text: execute it, print the results, and report success
 /// as 0 or failure as 1 (the error itself is already printed). Used by
 /// both the one-shot path and the REPL's per-statement runs.
 priv fn run_catched(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
-    let failed = false
-    let results = db.run_script(text) catch {
-        sqlb.exec.ExecError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
-        sqlb.exec.ExecError.NoSuchColumn { table, column } => { err_out("no such column: ${table}.${column}"); failed = true; [] },
-        sqlb.exec.ExecError.ValuesMismatch { table } => { err_out("wrong number of values for table ${table}"); failed = true; [] },
-        sqlb.exec.ExecError.BindMismatch { needed, given } => { err_out("unbound parameter ${needed}: only ${given} bound"); failed = true; [] },
-        sqlb.exec.ExecError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); failed = true; [] },
-        sqlb.exec.ExecError.NoTransaction => { err_out("no transaction is active"); failed = true; [] },
-        sqlb.exec.ExecError.TransactionActive => { err_out("transaction is already active"); failed = true; [] },
-        sqlb.exec.ExecError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
-        sqlb.parser.ParseError.Unexpected { found } => { err_out("syntax error near ${found}"); failed = true; [] },
-        sqlb.parser.ParseError.Eof => { err_out("unexpected end of input"); failed = true; [] },
-        sqlb.parser.ParseError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
-        sqlb.schema.SchemaError.Malformed { what } => { err_out("malformed schema: ${what}"); failed = true; [] },
-        sqlb.schema.SchemaError.TableExists { name } => { err_out("table ${name} already exists"); failed = true; [] },
-        sqlb.schema.SchemaError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
-        sqlb.schema.SchemaError.IndexExists { name } => { err_out("index ${name} already exists"); failed = true; [] },
-        sqlb.schema.SchemaError.NoSuchIndex { name } => { err_out("no such index: ${name}"); failed = true; [] },
-        sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); failed = true; [] },
-        sqlb.schema.SchemaError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
-        sqlb.store.StoreError.NotADatabase => { err_out("file is not a database"); failed = true; [] },
-        sqlb.store.StoreError.Corrupted { what } => { err_out("database corrupted: ${what}"); failed = true; [] },
-        sqlb.store.StoreError.BadPageSize { size } => { err_out("bad page size: ${size}"); failed = true; [] },
-        sqlb.store.StoreError.BadEncoding { enc } => { err_out("bad text encoding: ${enc}"); failed = true; [] },
-        sqlb.store.StoreError.WalUnsupported { version } => { err_out("WAL mode not supported (version ${version})"); failed = true; [] },
-        sqlb.btree.BTreeError.Corrupted { what } => { err_out("corrupted b-tree: ${what}"); failed = true; [] },
-        sqlb.btree.BTreeError.Overfull => { err_out("b-tree page overfull"); failed = true; [] },
-        sqlb.record.RecordError.Truncated => { err_out("truncated record"); failed = true; [] },
-        sqlb.record.RecordError.BadHeader => { err_out("bad record header"); failed = true; [] },
-        sqlb.record.RecordError.BadText => { err_out("bad record text"); failed = true; [] },
-        sqlb.varint.VarintError.Truncated => { err_out("truncated varint"); failed = true; [] },
-        _ => { err_out("internal error"); failed = true; [] }
-    }
-    if failed {
+    let r = db.try_run(text)
+    if r is .Err(msg) {
+        err_out(msg)
         return 1
     }
-    let i: u64 = 0
-    while i < results.len() {
-        print_result(results[i], mut out)
-        i += 1
+    if r is .Ok(results) {
+        let i: u64 = 0
+        while i < results.len() {
+            sqlb.db.push_rows(results[i], mut out)
+            i += 1
+        }
     }
     return 0
 }
@@ -255,11 +199,75 @@ priv fn repl(mut db: sqlb.db.Db) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc,
     flush_out(mut out)?
 }
 
+/// `sqlb serve <db> [--port N] [--host ADDR]`: validate the database once
+/// up front (a bad file fails here, with the friendly message, not on every
+/// connection), then serve it until the process is killed.
+priv fn serve_mode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
+    let path = args[1]
+    let port: u64 = 17828
+    let host: str = "127.0.0.1"
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--port" {
+            if i + 1 >= args.len() {
+                err_out("--port needs a number")
+                return 1
+            }
+            let p: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1])?) } catch { _ => .None }
+            if p is .None {
+                err_out("bad --port: ${args[i + 1]}")
+                return 1
+            }
+            if p is .Some(v) {
+                if v > 65535 {
+                    err_out("port out of range: ${v}")
+                    return 1
+                }
+                port = v
+            }
+            i += 2
+        } else if args[i] == "--host" {
+            if i + 1 >= args.len() {
+                err_out("--host needs an address")
+                return 1
+            }
+            host = args[i + 1]
+            i += 2
+        } else {
+            err_out("unknown option: ${args[i]}")
+            return 1
+        }
+    }
+    // Validate once, up front: each connection re-opens the file itself
+    // (its own transaction state), but a corrupt database should be reported
+    // here, not as a per-connection ERR.
+    let db_r = sqlb.db.Db.open_friendly(path)
+    if db_r is .Err(msg) {
+        err_out(msg)
+        return 1
+    }
+    if db_r is .Ok(db) {
+        sqlb.db.Db.close(move db)?
+    }
+    let addr_o: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse_ip(host, port.to_u16())?) } catch { _ => .None }
+    if addr_o is .None {
+        err_out("bad --host: ${host}")
+        return 1
+    }
+    if addr_o is .Some(a) {
+        sqlb.server.serve(path, a)?
+    }
+    return 0
+}
+
 pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
     let args = std.os.args()
     if args.len() == 0 {
         std.sys.Stdio.eprintln(USAGE)
         return 1
+    }
+    if args.len() >= 2 && args[0] == "serve" {
+        return serve_mode(args)?
     }
     let path = args[0]
     let text: str = ""

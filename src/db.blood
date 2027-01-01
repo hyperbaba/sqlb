@@ -293,3 +293,90 @@ pub fn Db.run_script(mut db: Db, sql: str) -> Vec<sqlb.exec.StmtResult> needs { 
     }
     return out
 }
+
+// ---------------------------------------------------------------------------
+// friendly surface: one source of truth for the text users see, shared by
+// the CLI (which prints it) and the server (which answers with it)
+// ---------------------------------------------------------------------------
+
+/// Open with the CLI's friendly error text instead of the raw error union.
+pub fn Db.open_friendly(path: str) -> Result<Db, str> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    let r: Result<Db, str> = try { .Ok(Db.open(path)?) } catch {
+        sqlb.store.StoreError.NotADatabase => .Err("file is not a database: ${path}"),
+        sqlb.store.StoreError.Corrupted { what } => .Err("database corrupted: ${what}"),
+        sqlb.store.StoreError.BadPageSize { size } => .Err("bad page size: ${size}"),
+        sqlb.store.StoreError.BadEncoding { enc } => .Err("bad text encoding: ${enc}"),
+        sqlb.store.StoreError.WalUnsupported { version } => .Err("WAL mode not supported (version ${version})"),
+        sqlb.parser.ParseError.Unexpected { found } => .Err("schema parse error near ${found}"),
+        sqlb.parser.ParseError.Eof => .Err("schema parse error: unexpected end of input"),
+        sqlb.parser.ParseError.Unsupported { what } => .Err("unsupported schema: ${what}"),
+        sqlb.schema.SchemaError.Malformed { what } => .Err("malformed schema: ${what}"),
+        sqlb.schema.SchemaError.TableExists { name } => .Err("table ${name} already exists"),
+        sqlb.schema.SchemaError.NoSuchTable { name } => .Err("no such table: ${name}"),
+        sqlb.schema.SchemaError.IndexExists { name } => .Err("index ${name} already exists"),
+        sqlb.schema.SchemaError.NoSuchIndex { name } => .Err("no such index: ${name}"),
+        sqlb.schema.SchemaError.UniqueConstraint { cols } => .Err("UNIQUE constraint failed: ${cols}"),
+        sqlb.schema.SchemaError.Unsupported { what } => .Err("unsupported schema: ${what}"),
+        _ => .Err("cannot open database")
+    }
+    return r
+}
+
+/// Run a whole script, mapping every error to the friendly one-line text
+/// the CLI shows (the server answers ERR with the same strings).
+pub fn Db.try_run(mut db: Db, sql: str) -> Result<Vec<sqlb.exec.StmtResult>, str> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } {
+    let r: Result<Vec<sqlb.exec.StmtResult>, str> = try { .Ok(db.run_script(sql)?) } catch {
+        sqlb.exec.ExecError.NoSuchTable { name } => .Err("no such table: ${name}"),
+        sqlb.exec.ExecError.NoSuchColumn { table, column } => .Err("no such column: ${table}.${column}"),
+        sqlb.exec.ExecError.ValuesMismatch { table } => .Err("wrong number of values for table ${table}"),
+        sqlb.exec.ExecError.BindMismatch { needed, given } => .Err("unbound parameter ${needed}: only ${given} bound"),
+        sqlb.exec.ExecError.UniqueConstraint { cols } => .Err("UNIQUE constraint failed: ${cols}"),
+        sqlb.exec.ExecError.NoTransaction => .Err("no transaction is active"),
+        sqlb.exec.ExecError.TransactionActive => .Err("transaction is already active"),
+        sqlb.exec.ExecError.Unsupported { what } => .Err("unsupported: ${what}"),
+        sqlb.parser.ParseError.Unexpected { found } => .Err("syntax error near ${found}"),
+        sqlb.parser.ParseError.Eof => .Err("unexpected end of input"),
+        sqlb.parser.ParseError.Unsupported { what } => .Err("unsupported: ${what}"),
+        sqlb.schema.SchemaError.Malformed { what } => .Err("malformed schema: ${what}"),
+        sqlb.schema.SchemaError.TableExists { name } => .Err("table ${name} already exists"),
+        sqlb.schema.SchemaError.NoSuchTable { name } => .Err("no such table: ${name}"),
+        sqlb.schema.SchemaError.IndexExists { name } => .Err("index ${name} already exists"),
+        sqlb.schema.SchemaError.NoSuchIndex { name } => .Err("no such index: ${name}"),
+        sqlb.schema.SchemaError.UniqueConstraint { cols } => .Err("UNIQUE constraint failed: ${cols}"),
+        sqlb.schema.SchemaError.Unsupported { what } => .Err("unsupported schema: ${what}"),
+        sqlb.store.StoreError.NotADatabase => .Err("file is not a database"),
+        sqlb.store.StoreError.Corrupted { what } => .Err("database corrupted: ${what}"),
+        sqlb.store.StoreError.BadPageSize { size } => .Err("bad page size: ${size}"),
+        sqlb.store.StoreError.BadEncoding { enc } => .Err("bad text encoding: ${enc}"),
+        sqlb.store.StoreError.WalUnsupported { version } => .Err("WAL mode not supported (version ${version})"),
+        sqlb.btree.BTreeError.Corrupted { what } => .Err("corrupted b-tree: ${what}"),
+        sqlb.btree.BTreeError.Overfull => .Err("b-tree page overfull"),
+        sqlb.record.RecordError.Truncated => .Err("truncated record"),
+        sqlb.record.RecordError.BadHeader => .Err("bad record header"),
+        sqlb.record.RecordError.BadText => .Err("bad record text"),
+        sqlb.varint.VarintError.Truncated => .Err("truncated varint"),
+        _ => .Err("internal error")
+    }
+    return r
+}
+
+/// Append one result's rows to a buffer: one row per line, values '|'
+/// separated, NULL empty, blobs as x'..' (the CLI's list mode; the server's
+/// ROWS payload uses the same formatting). Changes/Done append nothing.
+pub fn push_rows(r: sqlb.exec.StmtResult, mut out: std.bytes.Bytes) {
+    if r is sqlb.exec.StmtResult.Rows(_, rows) {
+        let i: u64 = 0
+        while i < rows.len() {
+            let j: u64 = 0
+            while j < rows[i].len() {
+                if j > 0 {
+                    out.push_str("|")
+                }
+                sqlb.value.value_push_into(rows[i][j], mut out)
+                j += 1
+            }
+            out.push_str("\n")
+            i += 1
+        }
+    }
+}

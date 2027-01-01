@@ -1,0 +1,127 @@
+namespace sqlb
+
+// Server-mode tests: real sockets on an ephemeral port, driven same-thread.
+// The client writes its whole script first (the kernel buffers it), then
+// half-closes; serve_conn drains the buffer, sees the EOF, and answers —
+// so the test reads the answers back without any threading. Raw fds are
+// defer-closed (they are linear, and the fallible calls between accept and
+// the end of the test would otherwise leak them); the drain reads the
+// expected number of bytes rather than waiting for the FIN.
+
+test "server: statements are answered in order, errors do not kill the connection, a pending statement runs at EOF" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s1.db")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        // One write, four statements plus an unterminated tail: a batch, an
+        // error in the middle, and a statement that only completes at EOF.
+        std.sys.Net.send(client, std.bytes.of_str("CREATE TABLE t(x INTEGER);\nINSERT INTO t VALUES (41);\nINSERT INTO t VALUES (42);\nSELECT * FROM t;\nSELECT * FROM missing;\nSELECT x FROM t"))?
+        std.sys.Net.shutdown_write(client)?
+        let srv = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv)
+        let db = sqlb.db.Db.open(path)?
+        let served = sqlb.server.serve_conn(mut db, srv)?
+        assert served == 6
+        let expect: str = "OK\nCHANGED 1\nCHANGED 1\nROWS 2\n41\n42\nERR no such table: missing\nROWS 2\n41\n42\n"
+        let rx = std.bytes.Bytes.new()
+        let tries: u64 = 0
+        while rx.len() < expect.len() && tries < 200 {
+            let n = std.sys.Net.recv_upto(client, mut rx, 65536)?
+            if n == 0 {
+                break
+            }
+            tries += 1
+        }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        assert text == expect
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "server: a committed transaction is visible to the next connection" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s2.db")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        // Connection one: create, then one explicit transaction, then close.
+        let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        std.sys.Net.send(c1, std.bytes.of_str("CREATE TABLE t(x INTEGER);\nBEGIN;\nINSERT INTO t VALUES (7);\nCOMMIT;\n"))?
+        std.sys.Net.shutdown_write(c1)?
+        let s1 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s1)
+        let db1 = sqlb.db.Db.open(path)?
+        let n1 = sqlb.server.serve_conn(mut db1, s1)?
+        assert n1 == 4
+        sqlb.db.Db.close(move db1)?
+        // Connection two: a fresh Db on the same file sees the committed row.
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        std.sys.Net.send(c2, std.bytes.of_str("SELECT * FROM t;\n"))?
+        std.sys.Net.shutdown_write(c2)?
+        let s2 = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move s2)
+        let db2 = sqlb.db.Db.open(path)?
+        let n2 = sqlb.server.serve_conn(mut db2, s2)?
+        assert n2 == 1
+        let expect: str = "ROWS 1\n7\n"
+        let rx = std.bytes.Bytes.new()
+        let tries: u64 = 0
+        while rx.len() < expect.len() && tries < 200 {
+            let n = std.sys.Net.recv_upto(c2, mut rx, 65536)?
+            if n == 0 {
+                break
+            }
+            tries += 1
+        }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        assert text == expect
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "server: a statement spanning lines runs once, at its semicolon" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-server")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s3.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(x INTEGER)")?
+        db.run("INSERT INTO t VALUES (7)")?
+        sqlb.db.Db.close(move db)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.send(client, std.bytes.of_str("SELECT *\nFROM t;\n"))?
+        std.sys.Net.shutdown_write(client)?
+        let srv = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv)
+        let db2 = sqlb.db.Db.open(path)?
+        let served = sqlb.server.serve_conn(mut db2, srv)?
+        // One statement, one answer: the first line only accumulated.
+        assert served == 1
+        let expect: str = "ROWS 1\n7\n"
+        let rx = std.bytes.Bytes.new()
+        let tries: u64 = 0
+        while rx.len() < expect.len() && tries < 200 {
+            let n = std.sys.Net.recv_upto(client, mut rx, 65536)?
+            if n == 0 {
+                break
+            }
+            tries += 1
+        }
+        let text = std.text.from_utf8_lossy(rx.view_of())
+        assert text == expect
+        sqlb.db.Db.close(move db2)?
+    }
+}
