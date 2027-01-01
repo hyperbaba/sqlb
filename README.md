@@ -24,17 +24,17 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **insert-autocommit** — 2k rows, per-statement commit | 3431 ms | 14171 ms | **0.24x** ✅ |
-| **index-insert** — 2k rows with index maintenance | 10.7 ms | 31.5 ms | **0.34x** ✅ |
-| **delete-all** — DELETE 20k rows (truncate fast path) | 5.4 ms | 11.4 ms | **0.48x** ✅ |
-| **update-all** — UPDATE 20k rows (fused bulk rewrite) | 9.6 ms | 14.1 ms | **0.68x** ✅ |
+| **insert-autocommit** — 2k rows, per-statement commit | 3354 ms | 14048 ms | **0.24x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 10.2 ms | 32.6 ms | **0.31x** ✅ |
+| **delete-all** — DELETE 20k rows (truncate fast path) | 5.2 ms | 10.4 ms | **0.49x** ✅ |
+| **update-all** — UPDATE 20k rows (fused bulk rewrite) | 9.4 ms | 12.7 ms | **0.74x** ✅ |
 | **point-lookup** — 200 rowid seeks | 1.5 ms | 2.2 ms | **0.68x** ✅ |
-| **index-update** — UPDATE indexed column, 20k rows | 17.5 ms | 25.0 ms | **0.70x** ✅ |
-| **insert-txn** — 20k rows, one transaction | 42.3 ms | 55.7 ms | **0.76x** ✅ |
-| **scan-sorted** — SELECT * ORDER BY id | 9.2 ms | 10.7 ms | **0.86x** ✅ |
+| **index-update** — UPDATE indexed column, 20k rows | 18.3 ms | 25.3 ms | **0.72x** ✅ |
+| **insert-txn** — 20k rows, one transaction | 40.0 ms | 52.5 ms | **0.76x** ✅ |
+| **scan-sorted** — SELECT * ORDER BY id | 9.2 ms | 10.6 ms | **0.87x** ✅ |
 | **scan** — SELECT * 20k rows (sqlb formats every row) | 9.6 ms | 10.9 ms | **0.88x** ✅ |
-| index-point — 200 equality probes via index | 6.5 ms | 5.4 ms | 1.20x |
-| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.25x‡ |
+| index-point — 200 equality probes via index | 6.7 ms | 5.5 ms | 1.22x |
+| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.16x‡ |
 
 Quiet-window run, best-of-5; the SQLite side of write workloads is timed
 through its commit (the journal write + fsync is most of a write
@@ -48,7 +48,7 @@ eleven workloads** — per-statement-commit INSERT (0.24x: one commit
 `fdatasync` vs SQLite's journal create/write/fsync/unlink dance), inserts
 with index maintenance, DELETE-all, UPDATE-all, rowid point lookups,
 indexed-column UPDATE, bulk insert-in-transaction, and even full-table
-scans (0.86–0.88x — sqlb formats every output row; SQLite's fetchall does
+scans (0.87–0.88x — sqlb formats every output row; SQLite's fetchall does
 not). The write wins are the durability design paying off: SQLite's journal
 + `synchronous=FULL` commit costs more than sqlb's entire run on those
 workloads.

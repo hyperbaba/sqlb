@@ -15,8 +15,8 @@ Workloads:
                     no rollback journal)
   scan              SELECT * over the whole table (sqlb also formats every
                     row — the shell's list mode — into its output buffer)
-  scan-sorted       SELECT * ORDER BY id (sqlb sorts in memory; SQLite
-                    recognizes the INTEGER PRIMARY KEY order and streams)
+  scan-sorted       SELECT * ORDER BY id (sqlb skips the sort — rowid-alias
+                    order is the scan order; SQLite streams the same way)
   point-lookup      SELECT WHERE id = ? repeated (both engines: rowid
                     b-tree seeks via the INTEGER PRIMARY KEY alias)
   update-all        UPDATE every row (scan + record rewrite + commit)
@@ -297,7 +297,7 @@ def main():
            *pair(scan_script, "scan"))
 
     scan_sorted = write_script("scan_sorted.sql", ["SELECT * FROM t ORDER BY id"])
-    record("scan-sorted", "SELECT * ORDER BY id (sqlb sorts in memory)",
+    record("scan-sorted", "SELECT * ORDER BY id (sqlb skips the sort — rowid order is the scan order)",
            *pair(scan_sorted, "scan_sorted"))
 
     random.seed(7)

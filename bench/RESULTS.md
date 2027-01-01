@@ -19,20 +19,20 @@ Baselines: sqlb process start **0.4 ms**; Python interpreter start **9.1 ms**.
 
 | workload | note | sqlb best (ms) | sqlb med (ms) | sqlite best (ms) | sqlite med (ms) | sqlb/sqlite |
 |---|---|---|---|---|---|---|
-| insert-txn | 20k rows, one transaction; sqlite journal ON | 42.3 | 43.8 | 55.7 | 57.7 | **0.76x** |
-| | same, sqlite journal+synchronous OFF | | | 33.6 | 34.1 | |
-| insert-autocommit | 2k rows, per-statement commit; sqlite journal ON (default) | 3431.2 | 3596.7 | 14171.1 | 14297.6 | **0.24x** |
-| | same, sqlite journal+synchronous OFF | | | 19.1 | 19.6 | |
-| scan | SELECT * 20k rows (sqlb formats every row) | 9.6 | 10.2 | 10.9 | 11.2 | **0.88x** |
-| scan-sorted | SELECT * ORDER BY id (sqlb sorts in memory) | 9.2 | 9.4 | 10.7 | 10.9 | **0.86x** |
+| insert-txn | 20k rows, one transaction; sqlite journal ON | 40.0 | 40.5 | 52.5 | 54.4 | **0.76x** |
+| | same, sqlite journal+synchronous OFF | | | 34.4 | 35.1 | |
+| insert-autocommit | 2k rows, per-statement commit; sqlite journal ON (default) | 3353.9 | 3516.9 | 14047.6 | 14137.3 | **0.24x** |
+| | same, sqlite journal+synchronous OFF | | | 19.8 | 20.3 | |
+| scan | SELECT * 20k rows (sqlb formats every row) | 9.6 | 9.8 | 10.9 | 11.4 | **0.88x** |
+| scan-sorted | SELECT * ORDER BY id (no sort — rowid order is the scan order) | 9.2 | 9.8 | 10.6 | 11.0 | **0.87x** |
 | point-lookup | 200 rowid lookups on 20k rows (both: b-tree seeks) | 1.5 | 1.6 | 2.2 | 2.3 | **0.68x** |
-| update-all | UPDATE 20k rows (fused bulk rewrite) | 9.6 | 9.9 | 14.1 | 15.1 | **0.68x** |
-| delete-all | DELETE 20k rows (sqlb: truncate fast path) | 5.4 | 5.5 | 11.4 | 11.5 | **0.48x** |
-| index-point | 200 equality probes via INDEX(n) on 20k rows | 6.5 | 7.1 | 5.4 | 5.6 | 1.20x |
-| index-range | range scan n in [400,410] via INDEX(n) | 0.8 | 0.8 | 0.2 | 0.2 | 3.25x‡ |
-| index-update | UPDATE indexed column on 20k rows (fused rewrite + index rebuild) | 17.5 | 17.8 | 25.0 | 25.6 | **0.70x** |
-| index-insert | 2k rows inserted WITH index maintenance | 10.7 | 11.2 | 31.5 | 32.4 | **0.34x** |
-| open+query | sqlb includes process start (0.5 ms); sqlite is in-process | 0.6 | 0.7 | 0.0 | 0.0 | 13.74x* |
+| update-all | UPDATE 20k rows (fused bulk rewrite) | 9.4 | 9.6 | 12.7 | 13.0 | **0.74x** |
+| delete-all | DELETE 20k rows (sqlb: truncate fast path) | 5.2 | 5.2 | 10.4 | 10.5 | **0.49x** |
+| index-point | 200 equality probes via INDEX(n) on 20k rows | 6.7 | 6.9 | 5.5 | 5.6 | 1.22x |
+| index-range | range scan n in [400,410] via INDEX(n) | 0.8 | 0.9 | 0.2 | 0.3 | 3.16x‡ |
+| index-update | UPDATE indexed column on 20k rows (fused rewrite + index rebuild) | 18.3 | 18.5 | 25.3 | 26.1 | **0.72x** |
+| index-insert | 2k rows inserted WITH index maintenance | 10.2 | 10.7 | 32.6 | 33.3 | **0.31x** |
+| open+query | sqlb includes process start (0.4 ms); sqlite is in-process | 0.7 | 0.8 | 0.0 | 0.1 | 14.76x* |
 
 \* End-to-end as tools, sqlb wins: a `python3 -c` invocation pays 9.2 ms of
 interpreter start before its 0.0 ms query; `./sqlb db "SELECT …"` pays 0.5 ms
@@ -45,13 +45,13 @@ engine work.
 ## Where the wins are
 
 - **Nine of eleven workloads are faster than the SQLite C library through
-  its Python client**: insert-autocommit (0.24x), index-insert (0.34x),
-  delete-all (0.48x), index-update (0.70x), update-all (0.68x),
-  point-lookup (0.68x), insert-txn (0.76x), scan-sorted (0.86x),
+  its Python client**: insert-autocommit (0.24x), index-insert (0.31x),
+  delete-all (0.49x), update-all (0.74x), index-update (0.72x),
+  point-lookup (0.68x), insert-txn (0.76x), scan-sorted (0.87x),
   scan (0.88x).
-- **index-point (1.20x)** — the last engine-level gap: ~4000 row fetches
+- **index-point (1.22x)** — the last engine-level gap: ~4000 row fetches
   through the index at ~0.2 µs/fetch of interpreted per-row cost.
-- **index-range (3.25x), open+query** — process-floor bound; the engine
+- **index-range (3.16x), open+query** — process-floor bound; the engine
   work is already at SQLite's level.
 
 ## Durability matrix (why the autocommit row reads the way it does)
@@ -101,8 +101,9 @@ scope (see ARCHITECTURE.md → Deviations).
   output; SQLite's `fetchall` builds C tuples without formatting at all —
   sqlb wins anyway because its b-tree read path is cheaper. The f64 float
   renderer fast path (optimization 15) is what flipped this workload.
-  Sorting 20k rows in Blood adds ~0.4 ms over the unsorted scan; SQLite
-  streams the INTEGER PRIMARY KEY order for free.
+  ORDER BY id needs no sort: rowid-alias ascending order *is* the b-tree
+  scan order, and the planner skips the sort for it (same for SQLite's
+  streaming of the INTEGER PRIMARY KEY).
 - **point-lookup (0.68x)** — `WHERE id = K` on the INTEGER PRIMARY KEY
   alias is a rowid b-tree descent on both engines (sqlb: `narrow_scan` →
   `seek_ge`, one page touch per level). sqlb's per-probe cost is lower
@@ -243,9 +244,20 @@ insert-autocommit 0.0006x. What closed each gap:
     doubles (bench-shaped values, all binades, rounding/guard edges):
     zero mismatches. The exact implementation stays in-tree as the oracle
     (`real_to_text_exact`).
+16. **Batch-split piped scripts**: a piped script went through the REPL's
+    line loop — accumulate into `pending`, rescan the whole accumulation
+    for completeness per line (O(n²) on a script of incomplete statements),
+    per-line dispatch. Non-tty stdin now reads the whole script, splits it
+    once with the same quote/comment-aware scanner, and runs each chunk with
+    its own error isolation — byte-identical behavior across nine script
+    classes (multi-line statements, mid-script errors, unterminated tails,
+    comments, multi-line strings), ~5-10% off multi-statement scripts, and
+    the O(n²) accumulation pathology is gone by construction. (The tty REPL
+    is unchanged.)
 
 Per-statement cost breakdown (release build, 20k-statement scripts):
-REPL machinery (line scan, accumulation, statement split) ~0.1 µs;
+tty REPL machinery (line scan, accumulation, statement split) ~0.1 µs —
+piped scripts skip it entirely (batch-split path);
 parse ~0.5 µs (INSERT text); page-cache round trip (get → edit → put,
 4 KB) ~0.08 µs. The rest of a ~2.1 µs INSERT is record encode + b-tree
 surgery + dirty tracking spread over many small operations — there is no

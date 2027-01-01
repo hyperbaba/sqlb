@@ -181,6 +181,28 @@ priv fn read_line(mut carry: std.bytes.Bytes, mut start: u64) -> Option<str> nee
 /// a pipe gets no prompts at all and one write per big output burst.
 priv fn repl(mut db: sqlb.db.Db) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError } {
     let tty = stdin_is_tty()
+    if !tty {
+        // Piped script: read it all, split once with the same quote/comment-
+        // aware scanner the line loop uses per statement, and run each chunk
+        // with its own error isolation. Same semantics as the line loop
+        // (an unterminated trailing statement runs at EOF; a failing
+        // statement does not stop the script), without the per-line
+        // accumulate and completeness scans.
+        let data = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let text = std.text.from_utf8_lossy(data.view_of())
+        let chunks = sqlb.db.split_statements(text)
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < chunks.len() {
+            run_catched(mut db, chunks[i], mut out)
+            if out.len() > 65536 {
+                flush_out(mut out)?
+            }
+            i += 1
+        }
+        flush_out(mut out)?
+        return
+    }
     let pending: str = ""
     let carry = std.bytes.Bytes.new()
     let start: u64 = 0
