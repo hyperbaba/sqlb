@@ -119,12 +119,25 @@ Query paths (`src/exec.blood` → `src/btree.blood`):
   per-leaf copies). Unique indexes check conflicts before inserting.
 - **Bulk indexed-column UPDATE** (`UPDATE t SET c = v` with no WHERE, all
   non-inert indexes non-unique, and `c` indexed): skip per-row index ops
-  entirely — reset each touched index to an empty tree and re-insert from
-  the updated table scan. Unique indexes keep the row-by-row path so
-  swap-conflict semantics match SQLite (a two-row key swap must fail like
-  `UNIQUE constraint failed`). A late heuristic (index ops outnumber rows 1:4)
-  switches WHERE-bounded updates to the same rebuild when they are mostly
-  full-table.
+  entirely — reset each touched index to an empty tree and re-insert via
+  `index_insert_bulk`, which keeps the rightmost leaf in memory and
+  tail-appends while records arrive in ascending key order (an out-of-order
+  record falls back to a full descent; the cursor is re-established only on
+  a rightmost-at-every-level landing that is also the leaf's last cell).
+  Unique indexes keep the row-by-row path so swap-conflict semantics match
+  SQLite (a two-row key swap must fail). A late heuristic (index ops
+  outnumber rows 1:4) switches WHERE-bounded updates to the same rebuild
+  when they are mostly full-table.
+- **Fused bulk UPDATE rewrite** (`bulk_replace_field`): a WHERE-less UPDATE
+  of a single literal target that moves no rowid and needs no per-row index
+  maintenance rewrites the whole table in ONE tree walk — decode, replace
+  the field, re-encode, rebuild each leaf — with no scan materialization,
+  ops batch, or second walk. Replacement records can GROW (values 0/1 are
+  3-byte records; setting them to 7 makes 4-byte records): a near-full leaf
+  that cannot absorb the growth is emptied and its rows re-inserted through
+  the ordinary splitting path (a repair pass — a mid-walk split would need
+  parent cell lists the ancestors do not have yet). Without this, small-
+  record tables failed UPDATE outright with "b-tree page overfull".
 - **Ragged-depth rebuilds**: delete surgeries that splice subtrees of
   different depths set a ragged flag; the next `rebuild_tree`/
   `rebuild_index_tree` rebuilds in place (root page preserved) instead of
@@ -291,11 +304,11 @@ open+query, with SQLite's durability modes measured separately. Results,
 the per-commit fsync matrix, the optimization history (what closed each
 gap) and the structural analysis of the remaining ones are in
 `bench/RESULTS.md`. Headlines: sqlb **beats** the SQLite C library through
-its Python client on point-lookup (0.83x), index-insert (0.74x) and
-per-statement-commit INSERT (0.24x — sqlb's single commit `fdatasync`
-versus SQLite's journal create/write/fsync/unlink dance); it is within 2x
-on bulk insert (1.77x), scans (1.48x) and index point probes (1.76x); the
-remaining 4–6x on UPDATE/DELETE/index-rewrite is per-row interpreted
-overhead (~0.7 µs/row of Blood record churn versus VDBE's C memmove) on
-absolute times of 5–70 ms for 20k-row workloads. sqlb's process starts in
-0.5 ms versus 8.8 ms for a Python invocation.
+its Python client on per-statement-commit INSERT (0.22x — sqlb's single
+commit `fdatasync` versus SQLite's journal create/write/fsync/unlink
+dance), rowid point lookups (0.74x) and inserts with index maintenance
+(0.94x); it is within 2x on scans, index probes and indexed-column UPDATEs
+(1.3–1.8x). The remaining 3.8–5x on UPDATE-all/DELETE is per-row
+interpreted overhead on absolute times of 6–26 ms for 20k-row workloads.
+sqlb's process starts in 0.5–1.0 ms versus 8.8–18.4 ms for a Python
+invocation.

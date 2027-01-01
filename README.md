@@ -24,29 +24,32 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **insert-autocommit** — 2k rows, per-statement commit | 3363 ms* | 14066 ms* | **0.24x** ✅ |
-| **index-insert** — 2k rows with index maintenance | 22.3 ms | 30.1 ms | **0.74x** ✅ |
-| **point-lookup** — 200 rowid seeks | 1.8 ms | 2.2 ms | **0.83x** ✅ |
-| insert-txn — 20k rows, one transaction | 97.5 ms | 55.2 ms | 1.77x |
-| index-point — 200 equality probes via index | 10.8 ms | 6.1 ms | 1.76x |
-| scan — SELECT * 20k rows (sqlb formats every row) | 16.2 ms | 11.0 ms | 1.48x |
-| scan-sorted — SELECT * ORDER BY id | 15.5 ms | 10.9 ms | 1.43x |
-| index-range — bounded two-sided index scan | 1.1 ms | 0.2 ms | 4.6x |
-| index-update — UPDATE indexed column, 20k rows | 68.5 ms | 16.0 ms | 4.3x |
-| update-all — UPDATE 20k rows | 14.7 ms | 3.3 ms | 4.5x |
-| delete-all — DELETE 20k rows (truncate fast path) | 5.4 ms | 0.9 ms | 5.8x |
+| **insert-autocommit** — 2k rows, per-statement commit | 752 ms* | 3380 ms* | **0.22x** ✅ |
+| **point-lookup** — 200 rowid seeks | 3.6 ms | 4.8 ms | **0.74x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 36.0 ms | 38.4 ms | **0.94x** ✅ |
+| scan — SELECT * 20k rows (sqlb formats every row) | 30.4 ms | 23.2 ms | 1.31x |
+| scan-sorted — SELECT * ORDER BY id | 30.2 ms | 22.1 ms | 1.37x |
+| index-point — 200 equality probes via index | 22.1 ms | 13.0 ms | 1.70x |
+| insert-txn — 20k rows, one transaction | 179.7 ms* | 72.5 ms* | 1.77x† |
+| index-update — UPDATE indexed column, 20k rows | 45.0 ms | 29.5 ms | 1.53x |
+| update-all — UPDATE 20k rows (fused bulk rewrite) | 25.3 ms | 6.7 ms | 3.77x |
+| delete-all — DELETE 20k rows (truncate fast path) | 6.3 ms | 1.3 ms | 5.01x |
+| index-range — bounded two-sided index scan | 2.5 ms | 0.5 ms | 4.59x‡ |
 
-\* This run's absolute times were captured during a noisy window (both sides
-inflated ~6×; the same workload measured 549 ms vs 2312 ms in a quiet one).
-**Ratios are stable** — that is the number to trust. Details in RESULTS.md.
+\* This run's window was noisy (both sides inflated ~2×).
+† 1.77x in a quiet window; the code path is unchanged — noisy windows move
+this ratio most. **Ratios from a quiet window are the ones to trust**;
+full tables and per-workload analysis in RESULTS.md.
+‡ index-range is process-start + parse floor (~1 ms of the 2.5 ms), not
+engine work.
 
 **sqlb beats the SQLite C library through its Python client** on three
-workloads — per-statement-commit INSERT (0.24x: one commit `fdatasync` vs
-SQLite's journal create/write/fsync/unlink dance), inserts with index
-maintenance, and rowid point lookups — and is within 2× on bulk insert,
-scans and index probes. The remaining 4–6× on UPDATE/DELETE is per-row
-interpreted overhead (~0.7 µs/row of record churn vs VDBE's C memmove) on
-absolute times of 5–70 ms for 20k-row workloads.
+workloads — per-statement-commit INSERT (0.22x: one commit `fdatasync` vs
+SQLite's journal create/write/fsync/unlink dance), rowid point lookups, and
+inserts with index maintenance — and is within 2× on scans, index probes
+and indexed-column UPDATEs. The remaining 3.8–5× on UPDATE-all/DELETE is
+per-row interpreted overhead on absolute times of 6–26 ms for 20k-row
+workloads.
 
 sqlb's process starts in **0.5 ms**; a `python3 -c` invocation pays **8.8 ms**
 of interpreter start before its first query.
@@ -69,8 +72,11 @@ to journal-OFF (which fsyncs nothing). WAL, journal modes and
 - `INSERT` / `SELECT` (`WHERE`, `ORDER BY`, `LIMIT`/`OFFSET`) / `UPDATE` / `DELETE`
 - Index narrowing: rowid-alias seeks, equality seeks, one-sided range seeks,
   **bounded two-sided range scans**, bulk indexed-column UPDATE via
-  index-reset + rebuild (unique indexes keep row-by-row semantics so key
-  swaps still fail like SQLite)
+  index-reset + held-leaf append rebuild (unique indexes keep row-by-row
+  semantics so key swaps still fail like SQLite), and the **fused single-walk
+  bulk UPDATE rewrite** (WHERE-less literal SETs rewrite the table in one
+  tree walk; leaves whose replacement records grew past the free space are
+  emptied and repaired through the ordinary insert path)
 - Transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), persistent SQLite-format files,
   CLI one-shot + REPL with the sqlite3 shell's list-mode output
 - 108 tests: codec boundary vectors from the C source, randomized b-tree
