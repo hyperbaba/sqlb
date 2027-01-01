@@ -254,6 +254,14 @@ insert-autocommit 0.0006x. What closed each gap:
     comments, multi-line strings), ~5-10% off multi-statement scripts, and
     the O(n²) accumulation pathology is gone by construction. (The tty REPL
     is unchanged.)
+17. **LTO tested and rejected** (measurement note): `--lto=full`/`--lto=thin`
+    on top of PGO looked like a win in a sequential A/B (all-PGO runs then
+    all-LTO runs — window drift flipped the verdict), but an interleaved
+    A/B shows LTO-full *costs* 15% on insert-20k and ~10% on index-update
+    (aggressive cross-unit inlining bloats the hot write paths) while
+    gaining only ~4% on scan. The build stays `--release --pgo use=`.
+    Lesson recorded the hard way: **A/B benchmarks must interleave** —
+    sequential blocks on this box drift 10-20% within minutes.
 
 Per-statement cost breakdown (release build, 20k-statement scripts):
 tty REPL machinery (line scan, accumulation, statement split) ~0.1 µs —

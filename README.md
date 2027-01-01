@@ -97,7 +97,7 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain.
 ```sh
 blood build        # produces ./sqlb
 scripts/pgo.sh     # optional: profile-guided build, ~10% faster writes
-blood test         # 110 tests
+blood test         # 111 tests
 python3 bench/bench.py --runs 5 --rows 20000   # reproduce the benchmarks
 ```
 
