@@ -1,0 +1,189 @@
+namespace sqlb.schema
+
+// Schema-layer tests: fresh databases, create/drop round-trips through a
+// reopen, the rowid-alias rules from sqlite3AddPrimaryKey, cookie-driven
+// reload, and the error paths.
+
+priv fn create(mut store: sqlb.store.Store, move schema: sqlb.schema.Schema, sql: str) -> sqlb.schema.Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.parser.ParseError, sqlb.schema.SchemaError } {
+    let stmt = sqlb.parser.parse_one(sql)?
+    if stmt is .CreateTable(ct) {
+        return sqlb.schema.create_table(mut store, move schema, ct, sql)?
+    }
+    fail sqlb.schema.SchemaError.Malformed { what: "not a create table" }
+}
+
+/// create_table returning a SchemaError discriminant: 0 = success,
+/// 1 = Malformed, 2 = TableExists, 3 = NoSuchTable, 4 = Unsupported.
+priv fn create_kind(mut store: sqlb.store.Store, move schema: sqlb.schema.Schema, sql: str) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.parser.ParseError, sqlb.schema.SchemaError } {
+    let stmt = sqlb.parser.parse_one(sql)?
+    if stmt is .CreateTable(ct) {
+        let kind = try {
+            let _t = sqlb.schema.create_table(mut store, move schema, ct, sql)?
+            0
+        } catch {
+            sqlb.schema.SchemaError.Malformed { .. } => 1
+            sqlb.schema.SchemaError.TableExists { .. } => 2
+            sqlb.schema.SchemaError.NoSuchTable { .. } => 3
+            sqlb.schema.SchemaError.Unsupported { .. } => 4
+            _ => ?
+        }
+        return kind
+    }
+    fail sqlb.schema.SchemaError.Malformed { what: "not a create table" }
+}
+
+/// drop_table returning a SchemaError discriminant: 0 = success,
+/// 1 = Malformed, 2 = TableExists, 3 = NoSuchTable.
+priv fn drop_kind(mut store: sqlb.store.Store, move schema: sqlb.schema.Schema, name: str, if_exists: bool) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.schema.SchemaError } {
+    let kind = try {
+        let _t = sqlb.schema.drop_table(mut store, move schema, name, if_exists)?
+        0
+    } catch {
+        sqlb.schema.SchemaError.Malformed { .. } => 1
+        sqlb.schema.SchemaError.TableExists { .. } => 2
+        sqlb.schema.SchemaError.NoSuchTable { .. } => 3
+        _ => ?
+    }
+    return kind
+}
+
+test "fresh store loads an empty schema with a valid page 1" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let schema = load(mut store)?
+        assert schema.tables.len() == 0
+        // ensure_schema_root materialized a proper empty-leaf page 1.
+        let p1 = sqlb.store.Store.read_page(mut store, 1)?
+        assert p1[100] == 0x0d
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "create_table persists and reloads through a reopen" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let s0 = load(mut store)?
+        let c0 = s0.cookie
+        let sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+        let s1 = create(mut store, move s0, sql)?
+        assert s1.tables.len() == 1
+        assert s1.cookie == c0 + 1
+        assert find(s1, "t") is .Some(0)
+        let tbl = s1.tables[0].clone()
+        assert tbl.rootpgno == 2
+        assert tbl.rowid_alias == 0
+        assert tbl.columns.len() == 2
+        assert tbl.columns[0].is_rowid_alias == true
+        assert tbl.columns[0].affinity == sqlb.value.Affinity.Integer
+        assert tbl.columns[1].not_null == true
+        assert tbl.columns[1].affinity == sqlb.value.Affinity.Text
+        sqlb.store.Store.commit(mut store)?
+        sqlb.store.Store.close(move store)?
+        // Reopen: everything must come back from the file alone.
+        let store2 = sqlb.store.Store.open(path)?
+        let s2 = load(mut store2)?
+        assert s2.tables.len() == 1
+        assert s2.tables[0].name == "t"
+        assert s2.tables[0].rootpgno == 2
+        assert s2.tables[0].rowid_alias == 0
+        assert s2.tables[0].columns[1].not_null == true
+        assert s2.cookie == s1.cookie
+        sqlb.store.Store.close(move store2)?
+    }
+}
+
+test "rowid alias rules match sqlite3AddPrimaryKey" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let s = load(mut store)?
+        // INT is a different standard type than INTEGER: no alias.
+        let s = create(mut store, move s, "CREATE TABLE t1 (id INT PRIMARY KEY, x)")?
+        assert s.tables[0].rowid_alias == -1
+        // Table-level PRIMARY KEY over an INTEGER column: alias.
+        let s = create(mut store, move s, "CREATE TABLE t2 (id INTEGER, x TEXT, PRIMARY KEY (id))")?
+        assert s.tables[1].rowid_alias == 0
+        // DESC disqualifies the alias.
+        let s = create(mut store, move s, "CREATE TABLE t3 (id INTEGER PRIMARY KEY DESC, x)")?
+        assert s.tables[2].rowid_alias == -1
+        // No primary key at all.
+        let s = create(mut store, move s, "CREATE TABLE t4 (a INTEGER, b INTEGER)")?
+        assert s.tables[3].rowid_alias == -1
+        // Two column-level primary keys: malformed.
+        assert create_kind(mut store, move s.clone(), "CREATE TABLE t5 (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY)")? == 1
+        // A table-level key naming an unknown column: malformed.
+        assert create_kind(mut store, move s.clone(), "CREATE TABLE t6 (a INTEGER, PRIMARY KEY (zz))")? == 1
+        // WITHOUT ROWID is not supported in v1.
+        assert create_kind(mut store, move s.clone(), "CREATE TABLE t7 (a INTEGER) WITHOUT ROWID")? == 4
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "drop_table frees the tree and removes the master row" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let s = load(mut store)?
+        let s = create(mut store, move s, "CREATE TABLE a (x INTEGER)")?
+        let s = create(mut store, move s, "CREATE TABLE b (y INTEGER)")?
+        assert find(s, "a") is .Some(_)
+        assert find(s, "b") is .Some(_)
+        let s2 = drop_table(mut store, move s, "a", false)?
+        assert find(s2, "a") is .None
+        assert find(s2, "b") is .Some(0)
+        // The master row for a is gone; b's remains.
+        let rows = sqlb.btree.scan_all(mut store, 1)?
+        assert rows.len() == 1
+        // Dropping a missing table: error, or a no-op with IF EXISTS.
+        let s3 = drop_table(mut store, move s2.clone(), "a", true)?
+        assert s3.cookie == s2.cookie
+        assert drop_kind(mut store, move s2, "a", false)? == 3
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "reload follows the schema cookie" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let s = load(mut store)?
+        let s = create(mut store, move s, "CREATE TABLE t (x INTEGER)")?
+        // Simulate an external writer bumping the cookie.
+        let bumped = s.cookie + 4
+        sqlb.store.Store.set_schema_cookie(mut store, bumped)
+        let s2 = reload(mut store, move s)?
+        assert s2.cookie == bumped
+        assert s2.tables.len() == 1
+        assert s2.tables[0].name == "t"
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "duplicate create: error, or no-op with IF NOT EXISTS" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-schema")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "s.db")
+        let store = sqlb.store.Store.open(path)?
+        let s = load(mut store)?
+        let s = create(mut store, move s, "CREATE TABLE t (x INTEGER)")?
+        let c1 = s.cookie
+        assert create_kind(mut store, move s.clone(), "CREATE TABLE t (x INTEGER)")? == 2
+        let s2 = create(mut store, move s, "CREATE TABLE IF NOT EXISTS t (x INTEGER)")?
+        assert s2.tables.len() == 1
+        assert s2.cookie == c1
+        sqlb.store.Store.close(move store)?
+    }
+}

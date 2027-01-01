@@ -1,0 +1,193 @@
+namespace sqlb.store.test
+
+// Store (pager) tests: everything is verified by reopening the file, which
+// is what a real database consumer does. The python-sqlite3 cross-check of
+// the on-disk layout happens at the E2E stage, once the btree can build a
+// queryable database.
+
+test "a fresh store creates a valid empty database" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "fresh.db")
+        let s = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.page_size(s) == 4096
+        assert sqlb.store.Store.npages(s) == 0
+        // Touching a page must make the file real.
+        let pg = sqlb.store.Store.alloc_page(mut s)
+        assert pg == 1
+        let page = sqlb.store.Store.read_page(mut s, 1)?
+        let page = page
+        // Bytes 0..99 of page 1 are the file header, which commit() rewrites;
+        // the payload marker goes after it.
+        page[100] = 0x42
+        sqlb.store.Store.write_page(mut s, 1, move page)?
+        sqlb.store.Store.commit(mut s)?
+        assert sqlb.store.Store.npages(s) == 1
+        sqlb.store.Store.close(move s)?
+        // The file exists and is exactly one page.
+        let st = std.sys.Fs.stat(path)?
+        assert st.len == 4096
+        // Reopening sees the written page and the persisted header.
+        let s2 = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.npages(s2) == 1
+        let p = sqlb.store.Store.read_page(mut s2, 1)?
+        assert p[100] == 0x42
+        // The magic and page-size fields are where SQLite puts them.
+        assert p[0..15] == b"SQLite format 3"
+        assert p[16] == 0x10
+        assert p[17] == 0x00
+        assert p[18] == 1
+        assert p[19] == 1
+        let fmt: [u8; 4] = [0x00, 0x00, 0x00, 0x04]
+        assert p[44..48] == fmt
+        let ver: [u8; 4] = [0x00, 0x00, 0x00, 0x00]
+        assert p[96..100] != ver
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "the change counter persists and advances per commit" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "counter.db")
+        let s = sqlb.store.Store.open(path)?
+        let pg = sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.write_page(mut s, pg, Vec.filled(4096, 7))?
+        sqlb.store.Store.commit(mut s)?
+        let c1 = sqlb.store.Store.change_counter(s)
+        assert c1 == 1
+        sqlb.store.Store.commit(mut s)?
+        assert sqlb.store.Store.change_counter(s) == c1
+        sqlb.store.Store.close(move s)?
+        let s2 = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.change_counter(s2) == c1
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "freed pages are reused after a reopen" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "freelist.db")
+        let s = sqlb.store.Store.open(path)?
+        let a = sqlb.store.Store.alloc_page(mut s)
+        let b = sqlb.store.Store.alloc_page(mut s)
+        let c = sqlb.store.Store.alloc_page(mut s)
+        assert a == 1
+        assert b == 2
+        assert c == 3
+        sqlb.store.Store.free_page(mut s, b)
+        sqlb.store.Store.commit(mut s)?
+        // The freelist trunk page is itself a page past the end.
+        assert sqlb.store.Store.npages(s) == 4
+        sqlb.store.Store.close(move s)?
+        // Reopen: the freelist trunk must have been persisted and reloaded.
+        let s2 = sqlb.store.Store.open(path)?
+        let reused = sqlb.store.Store.alloc_page(mut s2)
+        assert reused == b
+        // The reused page comes back zero-filled, never with stale content.
+        let p = sqlb.store.Store.read_page(mut s2, reused)?
+        assert p[100] == 0
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "rollback discards pages allocated in the transaction" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "rollback.db")
+        let s = sqlb.store.Store.open(path)?
+        let a = sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.write_page(mut s, a, Vec.filled(4096, 1))?
+        sqlb.store.Store.commit(mut s)?
+        assert sqlb.store.Store.npages(s) == 1
+        sqlb.store.Store.begin(mut s)
+        let b = sqlb.store.Store.alloc_page(mut s)
+        assert b == 2
+        sqlb.store.Store.write_page(mut s, b, Vec.filled(4096, 2))?
+        sqlb.store.Store.rollback(mut s)
+        assert !sqlb.store.Store.in_transaction(s)
+        assert sqlb.store.Store.npages(s) == 1
+        sqlb.store.Store.close(move s)?
+        // The rolled-back page never reached the file.
+        let st = std.sys.Fs.stat(path)?
+        assert st.len == 4096
+        let s2 = sqlb.store.Store.open(path)?
+        let p = sqlb.store.Store.read_page(mut s2, 1)?
+        // Page 1's first 100 bytes are the file header, rewritten at commit.
+        assert p[100] == 1
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "committed transactions survive and continue" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "tx.db")
+        let s = sqlb.store.Store.open(path)?
+        sqlb.store.Store.begin(mut s)
+        let a = sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.write_page(mut s, a, Vec.filled(4096, 9))?
+        sqlb.store.Store.commit(mut s)?
+        assert !sqlb.store.Store.in_transaction(s)
+        let b = sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.write_page(mut s, b, Vec.filled(4096, 8))?
+        sqlb.store.Store.commit(mut s)?
+        sqlb.store.Store.close(move s)?
+        let s2 = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.npages(s2) == 2
+        // Page 1's first 100 bytes are the file header, rewritten at commit.
+        assert sqlb.store.Store.read_page(mut s2, 1)?[100] == 9
+        assert sqlb.store.Store.read_page(mut s2, 2)?[0] == 8
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "a non-database file is refused" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "junk.db")
+        let junk: Vec<u8> = Vec.filled(4096, 0xAB)
+        std.sys.Fs.write(path, junk)?
+        let ok = try {
+            let s = sqlb.store.Store.open(path)?
+            sqlb.store.Store.close(move s)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !ok
+    }
+}
+
+test "a WAL-mode file is refused" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "wal.db")
+        let s = sqlb.store.Store.open(path)?
+        let pg = sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.write_page(mut s, pg, Vec.filled(4096, 0))?
+        sqlb.store.Store.commit(mut s)?
+        sqlb.store.Store.close(move s)?
+        // Patch write-version to 2 (WAL) in place.
+        let buf = std.sys.Fs.read(path)?
+        assert buf.len() == 4096
+        buf[18] = 2
+        std.sys.Fs.write(path, buf)?
+        let ok = try {
+            let s = sqlb.store.Store.open(path)?
+            sqlb.store.Store.close(move s)?
+            true
+        } catch {
+            _ => false
+        }
+        assert !ok
+    }
+}

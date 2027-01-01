@@ -1,0 +1,948 @@
+namespace sqlb
+
+// End-to-end statement tests: open a real file, run statements through the
+// parser and the executor, verify results. Also used as the seed of the
+// cross-tool checks (python sqlite3 reading sqlb files and back).
+
+test "insert, select all, where, limit, offset" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e1.db")
+        let db = sqlb.db.Db.open(path)?
+        let _ = db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?
+        db.run("INSERT INTO t VALUES (1, 'alice', 30)")?
+        db.run("INSERT INTO t VALUES (2, 'bob', 25)")?
+        db.run("INSERT INTO t VALUES (3, 'carol', 35)")?
+        let r = db.run("SELECT * FROM t ORDER BY id")?
+        if r is sqlb.exec.StmtResult.Rows(names, rows) {
+            assert names.len() == 3
+            assert rows.len() == 3
+            assert sqlb.value.value_display(rows[0][1].clone()) == "alice"
+            assert rows[0][0] is sqlb.value.Value.Int(1)
+            assert rows[2][2] is sqlb.value.Value.Int(35)
+        } else {
+            assert false
+        }
+        let r2 = db.run("SELECT name FROM t WHERE age > 26")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+            assert sqlb.value.value_display(rows2[0][0].clone()) == "alice"
+            assert sqlb.value.value_display(rows2[1][0].clone()) == "carol"
+        } else {
+            assert false
+        }
+        let r3 = db.run("SELECT name FROM t ORDER BY id LIMIT 1 OFFSET 1")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert sqlb.value.value_display(rows3[0][0].clone()) == "bob"
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "insert with an explicit column list and a missing value becomes NULL" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e2.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT)")?
+        db.run("INSERT INTO t (id, b) VALUES (7, 'x')")?
+        let r = db.run("SELECT id, a, b FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert rows[0][0] is sqlb.value.Value.Int(7)
+            assert rows[0][1] is sqlb.value.Value.Null
+            assert sqlb.value.value_display(rows[0][2].clone()) == "x"
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "auto rowids count up and a duplicate rowid replaces" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e3.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(a TEXT, b INTEGER)")?
+        db.run("INSERT INTO t VALUES ('x', 1)")?
+        db.run("INSERT INTO t VALUES ('y', 2)")?
+        let r = db.run("SELECT b FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+            assert rows[0][0] is sqlb.value.Value.Int(1)
+            assert rows[1][0] is sqlb.value.Value.Int(2)
+        } else {
+            assert false
+        }
+        // No id column: rowids are 1 and 2. Replace semantics are tested
+        // below on a table WITH an alias.
+        sqlb.db.Db.close(move db)?
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT)")?
+        db.run("INSERT INTO u VALUES (1, 'one')")?
+        db.run("INSERT INTO u VALUES (1, 'uno')")?
+        let r2 = db.run("SELECT v FROM u")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 1
+            assert sqlb.value.value_display(rows2[0][0].clone()) == "uno"
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "update changes matched rows only" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e4.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, n INTEGER)")?
+        db.run("INSERT INTO t VALUES (1, 10)")?
+        db.run("INSERT INTO t VALUES (2, 20)")?
+        db.run("INSERT INTO t VALUES (3, 30)")?
+        let r = db.run("UPDATE t SET n = 99 WHERE id = 2")?
+        assert r is sqlb.exec.StmtResult.Changes(1)
+        let r2 = db.run("SELECT n FROM t WHERE id = 2")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows[0][0] is sqlb.value.Value.Int(99)
+        } else {
+            assert false
+        }
+        // No WHERE: all rows.
+        let r3 = db.run("UPDATE t SET n = 0")?
+        assert r3 is sqlb.exec.StmtResult.Changes(3)
+        let r4 = db.run("SELECT n FROM t ORDER BY id")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4[0][0] is sqlb.value.Value.Int(0)
+            assert rows4[2][0] is sqlb.value.Value.Int(0)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "delete removes matched rows and re-counts" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e5.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")?
+        db.run("INSERT INTO t VALUES (1, 5)")?
+        db.run("INSERT INTO t VALUES (2, 6)")?
+        db.run("INSERT INTO t VALUES (3, 7)")?
+        let r = db.run("DELETE FROM t WHERE v > 5")?
+        assert r is sqlb.exec.StmtResult.Changes(2)
+        let r2 = db.run("SELECT v FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert rows[0][0] is sqlb.value.Value.Int(5)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "a transaction rolls back fully, including schema" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e6.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        db.run("INSERT INTO t VALUES (1, 'a')")?
+        db.run("BEGIN")?
+        db.run("INSERT INTO t VALUES (2, 'b')")?
+        db.run("ROLLBACK")?
+        let r = db.run("SELECT v FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+        // Reopen: the committed state is all that survived.
+        let db2 = sqlb.db.Db.open(path)?
+        let r2 = db2.run("SELECT v FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 1
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "data persists across a reopen and is readable by python sqlite3" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e7.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?
+        db.run("INSERT INTO t VALUES (1, 'alice', 30)")?
+        db.run("INSERT INTO t VALUES (2, 'bob', 25)")?
+        sqlb.db.Db.close(move db)?
+        // Reopen with sqlb: the schema must come back from the file.
+        let db2 = sqlb.db.Db.open(path)?
+        let r = db2.run("SELECT name, age FROM t WHERE age > 26")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert sqlb.value.value_display(rows[0][0].clone()) == "alice"
+        } else {
+            assert false
+        }
+        // And with python sqlite3: the same query, same answer.
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "import sqlite3; c = sqlite3.connect('${path}'); print(c.execute('SELECT name FROM t WHERE age > 26').fetchall())")
+        let out = std.sys.Process.run(cmd)?
+        let text = out.stdout
+        assert (text.find("alice") ?? u64.MAX) != u64.MAX
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "errors: missing table, missing column, column count mismatch" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e8.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")?
+        // catch arms must produce the call's own type, so tag the errors
+        // as Changes(n) markers.
+        let r = db.run("SELECT * FROM nope") catch {
+            sqlb.exec.ExecError.NoSuchTable { .. } => sqlb.exec.StmtResult.Changes(101),
+            _ => ?
+        }
+        if r is sqlb.exec.StmtResult.Changes(n) {
+            assert n == 101
+        } else {
+            assert false
+        }
+        let r2 = db.run("SELECT zzz FROM t") catch {
+            sqlb.exec.ExecError.NoSuchColumn { .. } => sqlb.exec.StmtResult.Changes(202),
+            _ => ?
+        }
+        if r2 is sqlb.exec.StmtResult.Changes(n2) {
+            assert n2 == 202
+        } else {
+            assert false
+        }
+        let r3 = db.run("INSERT INTO t VALUES (1)") catch {
+            sqlb.exec.ExecError.ValuesMismatch { .. } => sqlb.exec.StmtResult.Changes(303),
+            _ => ?
+        }
+        if r3 is sqlb.exec.StmtResult.Changes(n3) {
+            assert n3 == 303
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+test "split_statements respects quotes and comments" {
+    let parts = sqlb.db.split_statements("CREATE TABLE t(a); -- note\nINSERT INTO t VALUES ('x;y'); /* multi\nline */ SELECT * FROM t;")
+    assert parts.len() == 3
+    assert parts[0] == "CREATE TABLE t(a)"
+    assert parts[1] == "INSERT INTO t VALUES ('x;y')"
+    assert parts[2] == "SELECT * FROM t"
+    // Semicolons inside quoted identifiers and doubled quotes stay put.
+    let parts2 = sqlb.db.split_statements("SELECT \"a;b\" FROM t WHERE c = 'it''s;fine'")
+    assert parts2.len() == 1
+    // A trailing partial statement is still returned.
+    let parts3 = sqlb.db.split_statements("SELECT 1; SELECT")
+    assert parts3.len() == 2
+}
+
+test "run_script runs a whole multi-statement script" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e9.db")
+        let db = sqlb.db.Db.open(path)?
+        let results = db.run_script("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'); INSERT INTO t VALUES (2, 'b'); SELECT v FROM t ORDER BY id")?
+        assert results.len() == 4
+        let last = results[3]
+        if last is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+        // The schema survived: reopen and query.
+        let db2 = sqlb.db.Db.open(path)?
+        let r = db2.run("SELECT zzz FROM t") catch {
+            sqlb.exec.ExecError.NoSuchColumn { .. } => sqlb.exec.StmtResult.Changes(202),
+            _ => ?
+        }
+        if r is sqlb.exec.StmtResult.Changes(n) {
+            assert n == 202
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "stmt_complete detects finished statements" {
+    assert sqlb.db.stmt_complete("SELECT 1;")
+    assert sqlb.db.stmt_complete("SELECT 1; -- done\n")
+    assert !sqlb.db.stmt_complete("SELECT 1")
+    assert !sqlb.db.stmt_complete("SELECT 'unterminated")
+    assert !sqlb.db.stmt_complete("SELECT 1 /* block")
+    assert !sqlb.db.stmt_complete("")
+    assert sqlb.db.stmt_complete("SELECT 'a;b';")
+}
+
+test "LIMIT without WHERE reads only the rows it returns" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e10.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        let i: u64 = 1
+        while i <= 100 {
+            db.run("INSERT INTO t VALUES (${i}, 'x')")?
+            i += 1
+        }
+        // Plain LIMIT: the capped-scan path, first rows in rowid order.
+        let r = db.run("SELECT id FROM t LIMIT 3")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 3
+            assert rows[0][0] is sqlb.value.Value.Int(1)
+            assert rows[2][0] is sqlb.value.Value.Int(3)
+        } else {
+            assert false
+        }
+        // LIMIT with OFFSET on the capped path.
+        let r2 = db.run("SELECT id FROM t LIMIT 2 OFFSET 98")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+            assert rows2[0][0] is sqlb.value.Value.Int(99)
+            assert rows2[1][0] is sqlb.value.Value.Int(100)
+        } else {
+            assert false
+        }
+        // WHERE + LIMIT still scans (the filter decides what counts).
+        let r3 = db.run("SELECT id FROM t WHERE v = 'x' LIMIT 1")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert rows3[0][0] is sqlb.value.Value.Int(1)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "rowid narrowing: equality, ranges, gaps, reversed and text literals" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e11.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        // Sparse rowids: 10, 20, 30, 40, 50 plus a negative one.
+        db.run("INSERT INTO t VALUES (10, 'ten')")?
+        db.run("INSERT INTO t VALUES (20, 'twenty')")?
+        db.run("INSERT INTO t VALUES (30, 'thirty')")?
+        db.run("INSERT INTO t VALUES (40, 'forty')")?
+        db.run("INSERT INTO t VALUES (50, 'fifty')")?
+        db.run("INSERT INTO t VALUES (-5, 'neg')")?
+        // Equality hits.
+        let r = db.run("SELECT v FROM t WHERE id = 30")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert sqlb.value.value_display(rows[0][0].clone()) == "thirty"
+        } else {
+            assert false
+        }
+        // Equality misses (narrowing must not skip the true answer).
+        let r2 = db.run("SELECT v FROM t WHERE id = 31")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 0
+        } else {
+            assert false
+        }
+        // Negative rowid equality.
+        let r3 = db.run("SELECT v FROM t WHERE id = -5")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert sqlb.value.value_display(rows3[0][0].clone()) == "neg"
+        } else {
+            assert false
+        }
+        // Reversed literal.
+        let r4 = db.run("SELECT v FROM t WHERE 20 = id")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 1
+            assert sqlb.value.value_display(rows4[0][0].clone()) == "twenty"
+        } else {
+            assert false
+        }
+        // Text literal with INTEGER affinity.
+        let r5 = db.run("SELECT v FROM t WHERE id = '40'")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5.len() == 1
+            assert sqlb.value.value_display(rows5[0][0].clone()) == "forty"
+        } else {
+            assert false
+        }
+        // Range >= and >.
+        let r6 = db.run("SELECT v FROM t WHERE id >= 30")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6.len() == 3
+        } else {
+            assert false
+        }
+        let r7 = db.run("SELECT v FROM t WHERE id > 30")?
+        if r7 is sqlb.exec.StmtResult.Rows(_, rows7) {
+            assert rows7.len() == 2
+            assert sqlb.value.value_display(rows7[0][0].clone()) == "forty"
+        } else {
+            assert false
+        }
+        // Range + other conjuncts (cap must not cut filtered matches).
+        let r8 = db.run("SELECT v FROM t WHERE id > 5 AND v = 'fifty'")?
+        if r8 is sqlb.exec.StmtResult.Rows(_, rows8) {
+            assert rows8.len() == 1
+        } else {
+            assert false
+        }
+        // Range + LIMIT/OFFSET.
+        let r9 = db.run("SELECT v FROM t WHERE id > 5 ORDER BY id LIMIT 2 OFFSET 1")?
+        if r9 is sqlb.exec.StmtResult.Rows(_, rows9) {
+            assert rows9.len() == 2
+            assert sqlb.value.value_display(rows9[0][0].clone()) == "twenty"
+            assert sqlb.value.value_display(rows9[1][0].clone()) == "thirty"
+        } else {
+            assert false
+        }
+        // Lt/Le keep the full-scan path (no backward scan in v1).
+        let r10 = db.run("SELECT v FROM t WHERE id < 20")?
+        if r10 is sqlb.exec.StmtResult.Rows(_, rows10) {
+            assert rows10.len() == 2
+        } else {
+            assert false
+        }
+        // Non-integer table: no alias, no narrowing, correctness anyway.
+        db.run("CREATE TABLE u(a TEXT)")?
+        db.run("INSERT INTO u VALUES ('x')")?
+        let r11 = db.run("SELECT a FROM u WHERE a = 'x'")?
+        if r11 is sqlb.exec.StmtResult.Rows(_, rows11) {
+            assert rows11.len() == 1
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "ORDER BY rowid alias ascending skips the sort, descending still orders" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "e12.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        db.run("INSERT INTO t VALUES (5, 'e')")?
+        db.run("INSERT INTO t VALUES (1, 'a')")?
+        db.run("INSERT INTO t VALUES (3, 'c')")?
+        db.run("INSERT INTO t VALUES (2, 'b')")?
+        let r = db.run("SELECT id FROM t ORDER BY id")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 4
+            assert rows[0][0] is sqlb.value.Value.Int(1)
+            assert rows[3][0] is sqlb.value.Value.Int(5)
+        } else {
+            assert false
+        }
+        let r2 = db.run("SELECT id FROM t ORDER BY id DESC")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 4
+            assert rows2[0][0] is sqlb.value.Value.Int(5)
+            assert rows2[3][0] is sqlb.value.Value.Int(1)
+        } else {
+            assert false
+        }
+        // Narrowed scan + alias ORDER BY together.
+        let r3 = db.run("SELECT id FROM t WHERE id > 1 ORDER BY id")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 3
+            assert rows3[0][0] is sqlb.value.Value.Int(2)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "create index: narrowing, DML maintenance, drop" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-idx")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ix1.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(a INT, b TEXT)")?
+        db.run("INSERT INTO t VALUES (1, 'x')")?
+        db.run("INSERT INTO t VALUES (2, 'y')")?
+        db.run("INSERT INTO t VALUES (3, 'z')")?
+        db.run("INSERT INTO t VALUES (5, 'e')")?
+        db.run("CREATE INDEX ix ON t(a)")?
+        // Equality narrowing hits the index.
+        let r = db.run("SELECT b FROM t WHERE a = 2")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert sqlb.value.value_display(rows[0][0].clone()) == "y"
+        } else {
+            assert false
+        }
+        // Range narrowing (the WHERE filter re-checks the candidates).
+        let r2 = db.run("SELECT a FROM t WHERE a >= 2")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 3
+            assert rows2[0][0] is sqlb.value.Value.Int(2)
+            assert rows2[1][0] is sqlb.value.Value.Int(3)
+            assert rows2[2][0] is sqlb.value.Value.Int(5)
+        } else {
+            assert false
+        }
+        // The reversed literal form narrows too.
+        let r3 = db.run("SELECT b FROM t WHERE 2 = a")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert sqlb.value.value_display(rows3[0][0].clone()) == "y"
+        } else {
+            assert false
+        }
+        // INSERT maintains the index.
+        db.run("INSERT INTO t VALUES (4, 'd')")?
+        let r4 = db.run("SELECT b FROM t WHERE a = 4")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 1
+            assert sqlb.value.value_display(rows4[0][0].clone()) == "d"
+        } else {
+            assert false
+        }
+        // UPDATE of the indexed column moves the entry.
+        db.run("UPDATE t SET a = 9 WHERE b = 'z'")?
+        let r5 = db.run("SELECT b FROM t WHERE a = 9")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5.len() == 1
+            assert sqlb.value.value_display(rows5[0][0].clone()) == "z"
+        } else {
+            assert false
+        }
+        let r6 = db.run("SELECT b FROM t WHERE a = 3")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6.len() == 0
+        } else {
+            assert false
+        }
+        // UPDATE of a non-indexed column leaves the index alone.
+        db.run("UPDATE t SET b = 'zz' WHERE a = 4")?
+        let r7 = db.run("SELECT b FROM t WHERE a = 4")?
+        if r7 is sqlb.exec.StmtResult.Rows(_, rows7) {
+            assert rows7.len() == 1
+            assert sqlb.value.value_display(rows7[0][0].clone()) == "zz"
+        } else {
+            assert false
+        }
+        // DELETE removes the entry.
+        db.run("DELETE FROM t WHERE a = 5")?
+        let r8 = db.run("SELECT b FROM t WHERE a = 5")?
+        if r8 is sqlb.exec.StmtResult.Rows(_, rows8) {
+            assert rows8.len() == 0
+        } else {
+            assert false
+        }
+        // A rowid move (UPDATE on the alias) maintains every index.
+        db.run("CREATE TABLE u(id INTEGER PRIMARY KEY, v INT)")?
+        db.run("INSERT INTO u VALUES (1, 10)")?
+        db.run("INSERT INTO u VALUES (2, 20)")?
+        db.run("CREATE INDEX iv ON u(v)")?
+        db.run("UPDATE u SET id = 5 WHERE id = 1")?
+        let r9 = db.run("SELECT id FROM u WHERE v = 10")?
+        if r9 is sqlb.exec.StmtResult.Rows(_, rows9) {
+            assert rows9.len() == 1
+            assert rows9[0][0] is sqlb.value.Value.Int(5)
+        } else {
+            assert false
+        }
+        // DROP INDEX: DML keeps working; narrowing falls back to the scan.
+        db.run("DROP INDEX ix")?
+        db.run("INSERT INTO t VALUES (7, 'g')")?
+        let r10 = db.run("SELECT b FROM t WHERE a = 7")?
+        if r10 is sqlb.exec.StmtResult.Rows(_, rows10) {
+            assert rows10.len() == 1
+            assert sqlb.value.value_display(rows10[0][0].clone()) == "g"
+        } else {
+            assert false
+        }
+        // DROP TABLE cascades its indexes: reopen and keep working.
+        db.run("CREATE TABLE w(x INT)")?
+        db.run("CREATE INDEX wix ON w(x)")?
+        db.run("DROP TABLE w")?
+        sqlb.db.Db.close(move db)?
+        let db2 = sqlb.db.Db.open(path)?
+        db2.run("INSERT INTO t VALUES (8, 'h')")?
+        let r11 = db2.run("SELECT b FROM t WHERE a = 8")?
+        if r11 is sqlb.exec.StmtResult.Rows(_, rows11) {
+            assert rows11.len() == 1
+            assert sqlb.value.value_display(rows11[0][0].clone()) == "h"
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "unique indexes: autoindexes, composites, conflict messages, swap-update" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-idx")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ix2.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(a INT, b TEXT, UNIQUE(a, b))")?
+        // Composite autoindex: the FULL key decides.
+        db.run("INSERT INTO t VALUES (1, 'x')")?
+        let r = db.run("INSERT INTO t VALUES (1, 'x')") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r is sqlb.exec.StmtResult.Rows(names, _) {
+            assert names.len() == 1
+            assert names[0] == "t.a, t.b"
+        } else {
+            assert false
+        }
+        // A differing second column is no conflict (BINARY collation).
+        db.run("INSERT INTO t VALUES (1, 'X')")?
+        // Explicit unique on one column.
+        db.run("CREATE UNIQUE INDEX ux ON t(b)")?
+        db.run("INSERT INTO t VALUES (2, 'y')")?
+        let r2 = db.run("INSERT INTO t VALUES (3, 'y')") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r2 is sqlb.exec.StmtResult.Rows(names2, _) {
+            assert names2.len() == 1
+            assert names2[0] == "t.b"
+        } else {
+            assert false
+        }
+        // Once the holder is gone, the key frees.
+        db.run("DELETE FROM t WHERE a = 2")?
+        db.run("INSERT INTO t VALUES (3, 'y')")?
+        // A swap UPDATE fails under a unique index (row-by-row semantics).
+        db.run("CREATE TABLE s(k INT)")?
+        db.run("INSERT INTO s VALUES (1)")?
+        db.run("INSERT INTO s VALUES (2)")?
+        db.run("CREATE UNIQUE INDEX six ON s(k)")?
+        let r3 = db.run("UPDATE s SET k = 2 WHERE k = 1") catch {
+            sqlb.exec.ExecError.UniqueConstraint { .. } => sqlb.exec.StmtResult.Changes(303),
+            _ => ?
+        }
+        if r3 is sqlb.exec.StmtResult.Changes(n3) {
+            assert n3 == 303
+        } else {
+            assert false
+        }
+        // An idempotent UPDATE (same value) does not conflict with itself.
+        db.run("UPDATE s SET k = 1 WHERE k = 1")?
+        // Autoindex from a plain UNIQUE column constraint.
+        db.run("CREATE TABLE u(y INT, UNIQUE(y))")?
+        db.run("INSERT INTO u VALUES (10)")?
+        let r4 = db.run("INSERT INTO u VALUES (10)") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r4 is sqlb.exec.StmtResult.Rows(names4, _) {
+            assert names4.len() == 1
+            assert names4[0] == "u.y"
+        } else {
+            assert false
+        }
+        // A composite PRIMARY KEY gets an autoindex too.
+        db.run("CREATE TABLE p(pk INT, v INT, PRIMARY KEY(pk, v))")?
+        db.run("INSERT INTO p VALUES (1, 1)")?
+        let r5 = db.run("INSERT INTO p VALUES (1, 1)") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r5 is sqlb.exec.StmtResult.Rows(names5, _) {
+            assert names5.len() == 1
+            assert names5[0] == "p.pk, p.v"
+        } else {
+            assert false
+        }
+        // NULL keys never conflict (OP_NoConflict).
+        db.run("CREATE TABLE n(x UNIQUE)")?
+        db.run("INSERT INTO n VALUES (NULL)")?
+        db.run("INSERT INTO n VALUES (NULL)")?
+        db.run("INSERT INTO n VALUES (NULL)")?
+        let r6 = db.run("SELECT x FROM n")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6.len() == 3
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "DESC and NOCASE indexes: equality, ranges, unique folding" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-idx")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ix3.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(a TEXT)")?
+        db.run("CREATE INDEX idesc ON t(a DESC)")?
+        db.run("INSERT INTO t VALUES ('m')")?
+        db.run("INSERT INTO t VALUES ('a')")?
+        db.run("INSERT INTO t VALUES ('z')")?
+        db.run("INSERT INTO t VALUES ('M')")?
+        // Equality is direction-agnostic.
+        let r = db.run("SELECT a FROM t WHERE a = 'M'")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert sqlb.value.value_display(rows[0][0].clone()) == "M"
+        } else {
+            assert false
+        }
+        // Range: SQL semantics (a >= 'b' → 'm','z'); without ORDER BY the
+        // rows come back in index order (DESC: z before m), as SQLite does
+        // when it chooses an index scan.
+        let r2 = db.run("SELECT a FROM t WHERE a >= 'b'")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+            assert sqlb.value.value_display(rows2[0][0].clone()) == "z"
+            assert sqlb.value.value_display(rows2[1][0].clone()) == "m"
+        } else {
+            assert false
+        }
+        // NOCASE unique folds case.
+        db.run("CREATE TABLE n(x TEXT)")?
+        db.run("CREATE UNIQUE INDEX nx ON n(x COLLATE NOCASE)")?
+        db.run("INSERT INTO n VALUES ('ABC')")?
+        let r3 = db.run("INSERT INTO n VALUES ('abc')") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r3 is sqlb.exec.StmtResult.Rows(names3, _) {
+            assert names3.len() == 1
+            assert names3[0] == "n.x"
+        } else {
+            assert false
+        }
+        db.run("INSERT INTO n VALUES ('abd')")?
+        // NOCASE equality narrowing folds too — but the WHERE filter
+        // compares under the COLUMN's collation: n.x is BINARY, so
+        // 'ABD2' finds the folded candidate 'abd2' and then the filter
+        // rejects it (0 rows), while 'abd2' matches exactly.
+        let r4 = db.run("SELECT x FROM n WHERE x = 'abd'")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 1
+            assert sqlb.value.value_display(rows4[0][0].clone()) == "abd"
+        } else {
+            assert false
+        }
+        let r5 = db.run("SELECT x FROM n WHERE x = 'ABC'")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5.len() == 1
+            assert sqlb.value.value_display(rows5[0][0].clone()) == "ABC"
+        } else {
+            assert false
+        }
+        let r5b = db.run("SELECT x FROM n WHERE x = 'ABD2'")?
+        if r5b is sqlb.exec.StmtResult.Rows(_, rows5b) {
+            // No 'abd2' entry exists yet — no candidate, no rows.
+            assert rows5b.len() == 0
+        } else {
+            assert false
+        }
+        // NOCASE DESC: created, maintained, and usable.
+        db.run("CREATE INDEX nd ON n(x COLLATE NOCASE DESC)")?
+        db.run("INSERT INTO n VALUES ('abd2')")?
+        let r6 = db.run("SELECT x FROM n WHERE x = 'abd2'")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6.len() == 1
+            assert sqlb.value.value_display(rows6[0][0].clone()) == "abd2"
+        } else {
+            assert false
+        }
+        let r6b = db.run("SELECT x FROM n WHERE x = 'ABD2'")?
+        if r6b is sqlb.exec.StmtResult.Rows(_, rows6b) {
+            // The NOCASE index yields the folded candidate 'abd2', but the
+            // BINARY column collation rejects it in the filter.
+            assert rows6b.len() == 0
+        } else {
+            assert false
+        }
+        // A NOCASE COLUMN folds in WHERE and ORDER BY without any index.
+        db.run("CREATE TABLE m(x TEXT COLLATE NOCASE)")?
+        db.run("INSERT INTO m VALUES ('abd2')")?
+        db.run("INSERT INTO m VALUES ('ABC')")?
+        let r7 = db.run("SELECT x FROM m WHERE x = 'ABD2'")?
+        if r7 is sqlb.exec.StmtResult.Rows(_, rows7) {
+            assert rows7.len() == 1
+            assert sqlb.value.value_display(rows7[0][0].clone()) == "abd2"
+        } else {
+            assert false
+        }
+        let r8 = db.run("SELECT x FROM m ORDER BY x")?
+        if r8 is sqlb.exec.StmtResult.Rows(_, rows8) {
+            // Folded: abc < abd2.
+            assert rows8.len() == 2
+            assert sqlb.value.value_display(rows8[0][0].clone()) == "ABC"
+            assert sqlb.value.value_display(rows8[1][0].clone()) == "abd2"
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "partial indexes over-index safely; expression indexes are inert" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-idx")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ix4.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(a INT)")?
+        db.run("INSERT INTO t VALUES (1)")?
+        db.run("INSERT INTO t VALUES (2)")?
+        db.run("INSERT INTO t VALUES (-3)")?
+        db.run("INSERT INTO t VALUES (0)")?
+        // v1 maintains a partial index over ALL rows — a safe superset,
+        // since the WHERE filter re-checks every candidate.
+        db.run("CREATE INDEX pidx ON t(a) WHERE a > 0")?
+        let r = db.run("SELECT a FROM t WHERE a > 0")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+            assert rows[0][0] is sqlb.value.Value.Int(1)
+            assert rows[1][0] is sqlb.value.Value.Int(2)
+        } else {
+            assert false
+        }
+        // The over-indexed rows are found by the same index.
+        let r2 = db.run("SELECT a FROM t WHERE a = -3")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 1
+            assert rows2[0][0] is sqlb.value.Value.Int(-3)
+        } else {
+            assert false
+        }
+        // An expression index is inert: created empty, never maintained,
+        // never narrowed on — but DML keeps working.
+        db.run("CREATE INDEX eidx ON t(a + 0)")?
+        db.run("INSERT INTO t VALUES (5)")?
+        let r3 = db.run("SELECT a FROM t WHERE a = 5")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            // pidx (plain column) narrows; eidx is skipped.
+            assert rows3.len() == 1
+            assert rows3[0][0] is sqlb.value.Value.Int(5)
+        } else {
+            assert false
+        }
+        db.run("DROP INDEX eidx")?
+        db.run("DELETE FROM t WHERE a = 5")?
+        let r4 = db.run("SELECT a FROM t WHERE a = 5")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 0
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+    }
+}
+
+test "python interop: python-written indexes load; sqlb indexes are valid to python" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-idx")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ix5.db")
+        // Direction 1: python writes a database with DESC, NOCASE-unique,
+        // composite-autoindex (duplicated on purpose — dedup must keep one),
+        // and partial indexes, with rows.
+        let setup = "import sqlite3, os; p = '${path}'; os.path.exists(p) and os.remove(p); c = sqlite3.connect(p); c.execute('CREATE TABLE t(a INT, b TEXT)'); c.execute('CREATE INDEX ix ON t(a DESC)'); c.execute('CREATE UNIQUE INDEX ux ON t(b COLLATE NOCASE)'); c.execute('CREATE TABLE d(a INT, b INT, UNIQUE(a,b), UNIQUE(a,b))'); c.execute('CREATE INDEX px ON t(a) WHERE a > 0'); [(c.execute('INSERT INTO t VALUES (?, ?)', (i, 'v' + str(i)))) for i in range(1, 6)]; [(c.execute('INSERT INTO d VALUES (?, ?)', (i, i * 10))) for i in range(1, 4)]; c.commit(); c.close()"
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, setup)
+        let _out = std.sys.Process.run(cmd)?
+        let db = sqlb.db.Db.open(path)?
+        // The schema loaded: DML maintains the python-created indexes.
+        db.run("INSERT INTO t VALUES (7, 'V7')")?
+        let r = db.run("SELECT b FROM t WHERE a = 7")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 1
+            assert sqlb.value.value_display(rows[0][0].clone()) == "V7"
+        } else {
+            assert false
+        }
+        // NOCASE unique from python folds case.
+        let r2 = db.run("INSERT INTO t VALUES (8, 'v1')") catch {
+            sqlb.exec.ExecError.UniqueConstraint { .. } => sqlb.exec.StmtResult.Changes(202),
+            _ => ?
+        }
+        if r2 is sqlb.exec.StmtResult.Changes(n2) {
+            assert n2 == 202
+        } else {
+            assert false
+        }
+        // DESC range narrowing: a >= 4 covers 4, 5 and the earlier (7,'V7')
+        // insert; index order is DESC (7, 5, 4).
+        let r3 = db.run("SELECT a FROM t WHERE a >= 4")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 3
+            assert rows3[0][0] is sqlb.value.Value.Int(7)
+            assert rows3[1][0] is sqlb.value.Value.Int(5)
+            assert rows3[2][0] is sqlb.value.Value.Int(4)
+        } else {
+            assert false
+        }
+        // The composite autoindex (deduped to one by python) enforces.
+        let r4 = db.run("INSERT INTO d VALUES (1, 10)") catch {
+            sqlb.exec.ExecError.UniqueConstraint { cols } => sqlb.exec.StmtResult.Rows([cols.clone()], []),
+            _ => ?
+        }
+        if r4 is sqlb.exec.StmtResult.Rows(names4, _) {
+            assert names4.len() == 1
+            assert names4[0] == "d.a, d.b"
+        } else {
+            assert false
+        }
+        // A sqlb-created index on top, then close.
+        db.run("CREATE INDEX jx ON t(a)")?
+        sqlb.db.Db.close(move db)?
+        // Direction 2: python verifies the file — integrity, the deduped
+        // autoindex count, and the query planner using a sqlb index.
+        let check = "import sqlite3; c = sqlite3.connect('${path}'); print(c.execute('PRAGMA integrity_check').fetchone()[0]); print([r[0] for r in c.execute('SELECT name FROM sqlite_master WHERE type=?', ('index',)).fetchall()]); print([r[3] for r in c.execute('EXPLAIN QUERY PLAN SELECT * FROM t WHERE a = 5').fetchall()]); print(c.execute('SELECT count(*) FROM t WHERE a >= 4').fetchone()[0])"
+        let cmd2 = std.sys.command("python3")
+        std.sys.arg(mut cmd2, "-c")
+        std.sys.arg(mut cmd2, check)
+        let out2 = std.sys.Process.run(cmd2)?
+        let text = out2.stdout
+        assert (text.find("ok") ?? u64.MAX) != u64.MAX
+        // t has ix, ux, px + jx; d has exactly ONE deduped autoindex.
+        assert (text.find("sqlite_autoindex_d_1") ?? u64.MAX) != u64.MAX
+        assert (text.find("sqlite_autoindex_d_2") ?? u64.MAX) == u64.MAX
+        // The planner searches a sqlb-visible index.
+        assert (text.find("USING INDEX") ?? u64.MAX) != u64.MAX
+    }
+}

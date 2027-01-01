@@ -1,0 +1,1066 @@
+namespace sqlb.exec
+
+// The statement executor, after src/select.c, insert.c, update.c,
+// delete.c and where.c. v1 is a scan-and-filter executor (no VDBE, no
+// query planner): every statement scans the table's b-tree in rowid order,
+// applies WHERE, then ORDER BY / LIMIT / OFFSET. Indexes narrow the scan
+// when a WHERE equality/range hits an index's first column (eq/range
+// seeks deliver candidate rowids; the filter re-checks), and DML maintains
+// every index of the target table inline (unique conflicts fail the
+// statement, ABORT-only). Expression indexes are inert; partial (WHERE)
+// indexes are maintained over all rows.
+//
+// Affinity: written values go through apply_affinity for their column's
+// declared type (value.blood); comparisons apply the column's affinity to
+// the literal side, as SQLite does for "col = literal". A comparison with
+// a NULL operand yields NULL, which filters the row out.
+//
+// v1 deviations from SQLite, all documented in ARCHITECTURE.md: INSERT
+// with a duplicate rowid replaces the row (OR REPLACE semantics);
+// NOT NULL and composite primary keys are parsed but not enforced (UNIQUE
+// and primary keys ARE enforced through their autoindexes);
+// UPDATE moving a rowid onto an occupied rowid replaces that row;
+// AND/OR use two-valued truth (NULL is false-ish in boolean position).
+
+@derive(Show)
+pub enum ExecError {
+    NoSuchTable { name: str }
+    NoSuchColumn { table: str, column: str }
+    ValuesMismatch { table: str }
+    UniqueConstraint { cols: str }
+    NoTransaction
+    TransactionActive
+    Unsupported { what: str }
+}
+
+pub enum StmtResult {
+    Rows(Vec<str>, Vec<Vec<sqlb.value.Value>>)
+    Changes(u64)
+    Done
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+priv fn truthy(v: sqlb.value.Value) -> bool {
+    if v is .Null {
+        return false
+    }
+    let n = sqlb.value.cast_to_numeric(v)
+    if n is .Int(i) {
+        return i != 0
+    }
+    if n is .Real(r) {
+        return r != 0.0
+    }
+    return true
+}
+
+priv fn column_index(tbl: sqlb.schema.Table, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < tbl.columns.len() {
+        if std.text.ascii_lower_str(tbl.columns[i].name) == want {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn column_affinity(tbl: sqlb.schema.Table, name: str) -> sqlb.value.Affinity fails { ExecError } {
+    let idx = column_index(tbl, name)
+    if idx is .None {
+        fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: name.clone() }
+    }
+    return tbl.columns[idx ?? 0].affinity
+}
+
+/// True when the column's declared COLLATE is NOCASE (case-insensitive).
+priv fn column_collate_nocase(tbl: sqlb.schema.Table, name: str) -> bool {
+    let idx = column_index(tbl, name)
+    if idx is .None {
+        return false
+    }
+    std.text.ascii_lower_str(tbl.columns[idx ?? 0].collate) == "nocase"
+}
+
+priv fn table_of(schema: sqlb.schema.Schema, name: str) -> sqlb.schema.Table fails { ExecError } {
+    let idx = sqlb.schema.find(schema, name)
+    if idx is .None {
+        fail ExecError.NoSuchTable { name: name.clone() }
+    }
+    return schema.tables[idx ?? 0].clone()
+}
+
+/// One index on the target table, resolved for the statement: its KeyInfo
+/// and the mapping from index key field to table column. `inert` marks an
+/// index with any expression column — v1 never maintains or narrows on
+/// those (there is no expression evaluator).
+priv struct TIndex {
+    ix: sqlb.schema.Index
+    ki: Vec<sqlb.btree.KeyCol>
+    cidx: Vec<i64>
+    inert: bool
+}
+
+/// Every index on `tbl`, in master order, resolved.
+priv fn table_tindexes(schema: sqlb.schema.Schema, tbl: sqlb.schema.Table) -> Vec<TIndex> fails { ExecError } {
+    let out: Vec<TIndex> = []
+    let ids = sqlb.schema.table_indexes(schema, tbl.name)
+    let i: u64 = 0
+    while i < ids.len() {
+        let ix = schema.indexes[ids[i]].clone()
+        let ki = sqlb.schema.index_keyinfo(ix)
+        let cidx: Vec<i64> = []
+        let inert = false
+        let k: u64 = 0
+        while k < ix.cols.len() {
+            if ix.cols[k].expr {
+                cidx.push(-1)
+                inert = true
+            } else {
+                let j = column_index(tbl, ix.cols[k].col)
+                if j is .None {
+                    fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: ix.cols[k].col.clone() }
+                }
+                cidx.push((j ?? 0).to_i64())
+            }
+            k += 1
+        }
+        out.push(TIndex { ix: ix, ki: ki, cidx: cidx, inert: inert })
+        i += 1
+    }
+    out
+}
+
+/// The index key record for a row: the indexed column values taken from the
+/// table record's fields (already affinity-applied — INSERT and Python both
+/// store the column's affinity, so copying preserves the key's type) plus
+/// the trailing rowid. Missing slots (a Python record shorter than the
+/// schema) read as NULL.
+priv fn ix_key_rec(tix: TIndex, fields: [sqlb.value.Value], rowid: i64) -> Vec<u8> {
+    let vals: Vec<sqlb.value.Value> = []
+    let i: u64 = 0
+    while i < tix.cidx.len() {
+        let j = tix.cidx[i]
+        if j >= 0 && j.to_u64() < fields.len() {
+            vals.push(fields[j.to_u64()].clone())
+        } else {
+            vals.push(.Null)
+        }
+        i += 1
+    }
+    vals.push(.Int(rowid))
+    sqlb.record.encode(vals.view_of())
+}
+
+/// Decode one stored record into the row's column values; the rowid alias
+/// column reads back as the rowid (the record stores it as NULL).
+priv fn row_values(tbl: sqlb.schema.Table, fields: [sqlb.value.Value], rowid: i64) -> Vec<sqlb.value.Value> {
+    let row: Vec<sqlb.value.Value> = []
+    let i: u64 = 0
+    while i < tbl.columns.len() {
+        if i.to_i64() == tbl.rowid_alias {
+            row.push(.Int(rowid))
+        } else if i < fields.len() {
+            row.push(fields[i].clone())
+        } else {
+            row.push(.Null)
+        }
+        i += 1
+    }
+    row
+}
+
+/// A rowid value: integers pass through; reals convert losslessly or are
+/// truncated (CAST semantics); anything else is an error.
+priv fn value_rowid(v: sqlb.value.Value) -> i64 fails { ExecError } {
+    if v is .Int(i) {
+        return i
+    }
+    if v is .Real(_) {
+        let c = sqlb.value.cast_to_integer(v)
+        if c is .Int(i) {
+            return i
+        }
+        fail ExecError.Unsupported { what: "rowid value out of range" }
+    }
+    fail ExecError.Unsupported { what: "rowid must be an integer" }
+}
+
+priv fn eval_expr(e: sqlb.parser.Expr, tbl: sqlb.schema.Table, row: [sqlb.value.Value]) -> sqlb.value.Value fails { ExecError } {
+    if e is .Literal(v) {
+        return v.clone()
+    }
+    if e is .Column(name) {
+        let idx = column_index(tbl, name)
+        if idx is .None {
+            fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: name.clone() }
+        }
+        let k = idx ?? 0
+        if k < row.len() {
+            return row[k].clone()
+        }
+        return .Null
+    }
+    if e is .Not(inner) {
+        let v = eval_expr(inner, tbl, row)?
+        return .Int(if truthy(v) { 0 } else { 1 })
+    }
+    if e is .And(a, b) {
+        let av = eval_expr(a, tbl, row)?
+        let bv = eval_expr(b, tbl, row)?
+        return .Int(if truthy(av) && truthy(bv) { 1 } else { 0 })
+    }
+    if e is .Or(a, b) {
+        let av = eval_expr(a, tbl, row)?
+        let bv = eval_expr(b, tbl, row)?
+        return .Int(if truthy(av) || truthy(bv) { 1 } else { 0 })
+    }
+    if e is .Cmp(op, l, r) {
+        // Column affinity on the literal side ("col = '5'" against an
+        // INTEGER column converts '5' to 5, as SQLite does).
+        let out_lv = eval_expr(l, tbl, row)?
+        let out_rv = eval_expr(r, tbl, row)?
+        let nocase = false
+        if l is .Column(cn) {
+            let aff = column_affinity(tbl, cn)?
+            out_rv = sqlb.value.apply_affinity(out_rv, aff)
+            if column_collate_nocase(tbl, cn) {
+                nocase = true
+            }
+        }
+        if r is .Column(cn) {
+            let aff = column_affinity(tbl, cn)?
+            out_lv = sqlb.value.apply_affinity(out_lv, aff)
+            if !nocase && column_collate_nocase(tbl, cn) {
+                nocase = true
+            }
+        }
+        if out_lv is .Null || out_rv is .Null {
+            return .Null
+        }
+        // The comparison's collation: a NOCASE column compares through
+        // NOCASE (text-text folds; NULL/numeric/blob pairs keep the BINARY
+        // order, as sqlite3MemCompare consults the collation only for
+        // text-text). v1 takes the collation from either side; SQLite's
+        // propagation rules differ only for column-vs-column comparisons.
+        let ord = if nocase {
+            sqlb.value.compare_nocase(out_lv, out_rv)
+        } else {
+            sqlb.value.compare(out_lv, out_rv)
+        }
+        let hit = if op == sqlb.parser.CmpOp.Eq { ord == .Equal }
+            else if op == sqlb.parser.CmpOp.Ne { ord != .Equal }
+            else if op == sqlb.parser.CmpOp.Lt { ord == .Less }
+            else if op == sqlb.parser.CmpOp.Le { ord != .Greater }
+            else if op == sqlb.parser.CmpOp.Gt { ord == .Greater }
+            else { ord != .Less }
+        return .Int(if hit { 1 } else { 0 })
+    }
+    // Unreachable for the v1 grammar; keep the executor total.
+    fail ExecError.Unsupported { what: "expression" }
+}
+
+priv fn where_matches(w: sqlb.parser.Expr, tbl: sqlb.schema.Table, row: [sqlb.value.Value]) -> bool fails { ExecError } {
+    let v = eval_expr(w, tbl, row)?
+    truthy(v)
+}
+
+// ---------------------------------------------------------------------------
+// statements
+// ---------------------------------------------------------------------------
+
+/// An integer rowid from a literal (INTEGER affinity applied); None when
+/// the value cannot denote a rowid (reals must convert back exactly, so
+/// narrowing never skips rows on a lossy conversion).
+priv fn literal_rowid(move v: sqlb.value.Value) -> Option<i64> {
+    let av = sqlb.value.apply_affinity(v, sqlb.value.Affinity.Integer)
+    if av is .Int(i) {
+        return .Some(i)
+    }
+    if av is .Real(r) {
+        let c = sqlb.value.cast_to_integer(av)
+        if c is .Int(i) && i.to_f64() == r {
+            return .Some(i)
+        }
+    }
+    return .None
+}
+
+/// Flatten AND chains into a conjunct list (the parser folds AND
+/// left-associatively). OR branches and everything else stay opaque: a
+/// conjunct inside an OR cannot narrow a scan.
+priv fn collect_conjuncts(e: sqlb.parser.Expr, move out: Vec<sqlb.parser.Expr>) -> Vec<sqlb.parser.Expr> {
+    if e is sqlb.parser.Expr.And(l, r) {
+        let mid = collect_conjuncts(l, move out)
+        return collect_conjuncts(r, move mid)
+    }
+    let o = out
+    o.push(e.clone())
+    o
+}
+
+/// A rowid-alias comparison in WHERE narrows the scan: `id = K` reads one
+/// row, `id > K` starts at K. The filter still re-checks every surviving
+/// row, so narrowing can only skip rows that could not match anyway.
+/// Returns (start_rowid, raw_cap): cap 0 means "all rows at/above start";
+/// Eq caps at 1 (only that rowid can match); a range caps at OFFSET+LIMIT
+/// only when the alias comparison is the whole WHERE (any other conjunct
+/// filters, so raw rows cannot be capped). Lt/Le need a backward scan and
+/// keep the full-scan path in v1.
+priv fn narrow_scan(sel: sqlb.parser.SelectStmt, tbl: sqlb.schema.Table, offset: u64) -> Option<(i64, u64)> {
+    let alias = tbl.rowid_alias
+    if alias < 0 {
+        return .None
+    }
+    let we = sel.where.clone()
+    if we is .None {
+        return .None
+    }
+    let alias_name = tbl.columns[alias.to_u64()].name.clone()
+    let seed: Vec<sqlb.parser.Expr> = []
+    let conj = seed
+    if we is .Some(w) {
+        conj = collect_conjuncts(w, conj)
+    }
+    let n = conj.len()
+    let i: u64 = 0
+    while i < n {
+        let ci = conj[i].clone()
+        if ci is sqlb.parser.Expr.Cmp(op, l, r) {
+            let rid: Option<i64> = .None
+            let is_eq = false
+            let usable = false
+            if l is sqlb.parser.Expr.Column(cn) && std.text.eq_ignore_ascii_case(cn, alias_name) {
+                if r is sqlb.parser.Expr.Literal(v) {
+                    rid = literal_rowid(v.clone())
+                }
+                if rid is .Some(_) {
+                    is_eq = op == sqlb.parser.CmpOp.Eq
+                    usable = is_eq || op == sqlb.parser.CmpOp.Gt || op == sqlb.parser.CmpOp.Ge
+                }
+            }
+            if rid is .None && r is sqlb.parser.Expr.Column(cn2) && std.text.eq_ignore_ascii_case(cn2, alias_name) {
+                if l is sqlb.parser.Expr.Literal(v) && op == sqlb.parser.CmpOp.Eq {
+                    rid = literal_rowid(v.clone())
+                    is_eq = true
+                    usable = rid is .Some(_)
+                }
+            }
+            if usable && rid is .Some(x) {
+                let cap = if is_eq {
+                    1
+                } else if n == 1 && sel.limit is .Some(lv) && lv >= 0 {
+                    offset + lv.to_u64()
+                } else {
+                    0
+                }
+                return .Some((x, cap))
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// Index narrowing: a WHERE equality/range on the FIRST column of a usable
+/// index (non-expression; partial indexes are fine — they cover a superset
+/// of the matching rows) yields the candidate rowids from that index. Eq
+/// seeks exactly; Gt/Ge seek from the bound and the WHERE filter re-checks,
+/// so a superset is safe. The reversed literal form works for Eq. The
+/// search key takes the column's affinity, matching how the index stores
+/// values. A companion Le/Lt on the same column bounds the range from above
+/// (inclusive bound; the WHERE re-check handles strictness). Lt/Le alone
+/// and multi-column prefixes keep the full-scan path.
+priv fn ix_narrow(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, sel: sqlb.parser.SelectStmt, tixs: [TIndex]) -> Option<Vec<i64>> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError } {
+    let we = sel.where.clone()
+    if we is .None {
+        return .None
+    }
+    let seed: Vec<sqlb.parser.Expr> = []
+    let conj = seed
+    if we is .Some(w) {
+        conj = collect_conjuncts(w, conj)
+    }
+    let n = conj.len()
+    let i: u64 = 0
+    while i < n {
+        let ci = conj[i].clone()
+        if ci is sqlb.parser.Expr.Cmp(op, l, r) {
+            // Column-then-literal, or literal-then-column for Eq.
+            let colname: str = ""
+            let lit: Option<sqlb.value.Value> = .None
+            let op2 = op
+            if l is sqlb.parser.Expr.Column(cn) {
+                if r is sqlb.parser.Expr.Literal(v) {
+                    colname = cn.clone()
+                    lit = .Some(v.clone())
+                }
+            }
+            if lit is .None && r is sqlb.parser.Expr.Column(cn2) {
+                if l is sqlb.parser.Expr.Literal(v2) && op == sqlb.parser.CmpOp.Eq {
+                    colname = cn2.clone()
+                    lit = .Some(v2.clone())
+                    op2 = sqlb.parser.CmpOp.Eq
+                }
+            }
+            if lit is .Some(lv) && !colname.is_empty() {
+                // A companion Le/Lt conjunct on the SAME column bounds the
+                // range from above: index_scan_between stops at it instead
+                // of collecting the whole tail. Strict Gt/Lt edges are
+                // fine: the bound is treated as inclusive and the WHERE
+                // re-check filters the edge rows.
+                let hi_lit: Option<sqlb.value.Value> = .None
+                let hj: u64 = 0
+                while hj < n {
+                    if hj != i {
+                        let cj = conj[hj].clone()
+                        if cj is sqlb.parser.Expr.Cmp(opj, lj, rj) {
+                            if opj == sqlb.parser.CmpOp.Le || opj == sqlb.parser.CmpOp.Lt {
+                                if lj is sqlb.parser.Expr.Column(cnj) {
+                                    if std.text.eq_ignore_ascii_case(cnj, colname) {
+                                        if rj is sqlb.parser.Expr.Literal(vj) {
+                                            hi_lit = .Some(vj.clone())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    hj += 1
+                }
+                let ti: u64 = 0
+                while ti < tixs.len() {
+                    let tix = tixs[ti].clone()
+                    if tix.inert || tix.ix.cols.len() == 0 || tix.ix.cols[0].expr {
+                        ti += 1
+                        continue
+                    }
+                    if !std.text.eq_ignore_ascii_case(tix.ix.cols[0].col, colname) {
+                        ti += 1
+                        continue
+                    }
+                    let aff = tbl.columns[tix.cidx[0].to_u64()].affinity
+                    let kv = sqlb.value.apply_affinity(lv.clone(), aff)
+                    if op2 == sqlb.parser.CmpOp.Eq || op2 == sqlb.parser.CmpOp.Gt || op2 == sqlb.parser.CmpOp.Ge {
+                        let hits = if op2 == sqlb.parser.CmpOp.Eq {
+                            sqlb.btree.index_find_eq(mut store, tix.ix.rootpgno, kv, 0, tix.ki.view_of())?
+                        } else if hi_lit is .Some(hv2) {
+                            sqlb.btree.index_scan_between(mut store, tix.ix.rootpgno, kv, sqlb.value.apply_affinity(hv2.clone(), aff), 0, tix.ki.view_of())?
+                        } else {
+                            sqlb.btree.index_scan_ge(mut store, tix.ix.rootpgno, kv, 0, tix.ki.view_of())?
+                        }
+                        let rids: Vec<i64> = []
+                        let h: u64 = 0
+                        while h < hits.len() {
+                            rids.push(hits[h].0)
+                            h += 1
+                        }
+                        return .Some(rids)
+                    }
+                    ti += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return .None
+}
+
+priv fn exec_select(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, sel: sqlb.parser.SelectStmt, tixs: [TIndex]) -> StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
+    // A plain "first k rows" read (no WHERE, no ORDER BY) can cap the scan
+    // itself: LIMIT 1 becomes a few page touches instead of a full scan.
+    // WHERE + LIMIT still needs every row — the filter decides what counts.
+    let start = if sel.offset is .Some(o) && o > 0 { o.to_u64() } else { 0 }
+    let narrow = narrow_scan(sel, tbl, start)
+    // Index narrowing is the fallback when the rowid-alias scan does not
+    // apply; the WHERE filter re-checks every fetched row either way.
+    let ix_cands: Option<Vec<i64>> = .None
+    if narrow is .None {
+        ix_cands = ix_narrow(mut store, tbl, sel, tixs)?
+    }
+    let rows: Vec<(i64, Vec<u8>)> = if ix_cands is .Some(cands) {
+        // Fetch the candidate rows by rowid; a candidate whose row is
+        // somehow gone is skipped.
+        let fetched: Vec<(i64, Vec<u8>)> = []
+        let ci: u64 = 0
+        while ci < cands.len() {
+            let hit = sqlb.btree.seek_ge(mut store, tbl.rootpgno, cands[ci])?
+            if hit is .Some(h) && h.0 == cands[ci] {
+                fetched.push((h.0, h.1))
+            }
+            ci += 1
+        }
+        fetched
+    } else if narrow is .Some(np) {
+        sqlb.btree.scan_from(mut store, tbl.rootpgno, np.0, np.1)?
+    } else if sel.order is .None && sel.where is .None && sel.limit is .Some(l) && l >= 0 {
+        sqlb.btree.scan_n(mut store, tbl.rootpgno, start + l.to_u64())?
+    } else {
+        sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+    }
+    let matched: Vec<(i64, Vec<sqlb.value.Value>)> = []
+    for row_pack in rows {
+        let rowid = row_pack.0
+        let fields = sqlb.record.decode(row_pack.1.view_of())?
+        let row = row_values(tbl, fields.view_of(), rowid)
+        let keep = true
+        if sel.where is .Some(w) {
+            keep = where_matches(w, tbl, row.view_of())?
+        }
+        if keep {
+            matched.push((rowid, row))
+        }
+    }
+    // ORDER BY: sort by the column, ties broken by rowid in the same
+    // direction (a stable, total order).
+    if sel.order is .Some(ob) {
+        let idx = column_index(tbl, ob.col)
+        if idx is .None {
+            fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: ob.col.clone() }
+        }
+        let ci = idx ?? 0
+        let desc = ob.desc
+        // A NOCASE column sorts through NOCASE (text-text folds).
+        let ob_nocase = column_collate_nocase(tbl, ob.col)
+        // ORDER BY on the rowid alias ascending is already the scan order:
+        // the alias column reads back as the rowid, so sorting would be a
+        // no-op — skip it. Narrowed scans deliver rows in index order, not
+        // rowid order, so the skip only fires on an unnarrowed scan.
+        let alias_order = !desc && ci.to_i64() == tbl.rowid_alias && narrow is .None && ix_cands is .None
+        if !alias_order {
+        matched.sort_by { (a: (i64, Vec<sqlb.value.Value>), b: (i64, Vec<sqlb.value.Value>)) -> Ordering =>
+            let c = if ob_nocase {
+                sqlb.value.compare_nocase(a.1[ci].clone(), b.1[ci].clone())
+            } else {
+                sqlb.value.compare(a.1[ci].clone(), b.1[ci].clone())
+            }
+            let r = c
+            if desc {
+                r = if c == .Less { .Greater } else if c == .Greater { .Less } else { .Equal }
+            }
+            if r == .Equal {
+                r = if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+                if desc {
+                    r = if r == .Less { .Greater } else if r == .Greater { .Less } else { .Equal }
+                }
+            }
+            r
+        }
+        }
+    }
+    // LIMIT / OFFSET (negative LIMIT means unlimited; negative OFFSET 0).
+    // LIMIT caps the number of rows returned, starting at OFFSET.
+    let total = matched.len()
+    let lim = if sel.limit is .Some(l) && l >= 0 { l.to_u64() } else { total }
+    let end = if start + lim < total { start + lim } else { total }
+    // Projection.
+    let names: Vec<str> = []
+    let idxs: Vec<u64> = []
+    for sc in sel.columns {
+        if sc is .Star {
+            let i: u64 = 0
+            while i < tbl.columns.len() {
+                names.push(tbl.columns[i].name.clone())
+                idxs.push(i)
+                i += 1
+            }
+        }
+        if sc is .Name(cn) {
+            let ci2 = column_index(tbl, cn)
+            if ci2 is .None {
+                fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: cn.clone() }
+            }
+            names.push(cn.clone())
+            idxs.push(ci2 ?? 0)
+        }
+    }
+    let out: Vec<Vec<sqlb.value.Value>> = []
+    let k = start
+    while k < end && k < matched.len() {
+        let mrow = matched[k].1.clone()
+        let projected: Vec<sqlb.value.Value> = []
+        let j: u64 = 0
+        while j < idxs.len() {
+            let cj = idxs[j]
+            if cj < mrow.len() {
+                projected.push(mrow[cj].clone())
+            } else {
+                projected.push(.Null)
+            }
+            j += 1
+        }
+        out.push(projected)
+        k += 1
+    }
+    return .Rows(names, out)
+}
+
+priv fn exec_insert(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, ins: sqlb.parser.InsertStmt, tixs: [TIndex]) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
+    // Map every value expression to a column slot.
+    let slot: Vec<i64> = []
+    let si: u64 = 0
+    while si < tbl.columns.len() {
+        slot.push(-1)
+        si += 1
+    }
+    if ins.columns.len() > 0 {
+        if ins.columns.len() != ins.values.len() {
+            fail ExecError.ValuesMismatch { table: tbl.name.clone() }
+        }
+        let i: u64 = 0
+        while i < ins.columns.len() {
+            let ci = column_index(tbl, ins.columns[i])
+            if ci is .None {
+                fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: ins.columns[i].clone() }
+            }
+            slot[ci ?? 0] = i.to_i64()
+            i += 1
+        }
+    } else {
+        if ins.values.len() != tbl.columns.len() {
+            fail ExecError.ValuesMismatch { table: tbl.name.clone() }
+        }
+        let i: u64 = 0
+        while i < ins.values.len() {
+            slot[i] = i.to_i64()
+            i += 1
+        }
+    }
+    // The rowid: the alias column's value when given and non-NULL, else
+    // max+1 (or 1 for an empty table — SQLite's reuse rule).
+    let alias = tbl.rowid_alias
+    let rowid: i64 = 0
+    let have_rowid = false
+    if alias >= 0 {
+        let pos = slot[alias.to_u64()]
+        if pos >= 0 {
+            let empty: Vec<sqlb.value.Value> = []
+            let v = eval_expr(ins.values[pos.to_u64()], tbl, empty.view_of())?
+            let av = sqlb.value.apply_affinity(v, sqlb.value.Affinity.Integer)
+            if av is .Null {
+                // An explicit NULL takes the auto-rowid path below.
+                let _ = av
+            } else {
+                rowid = value_rowid(av)?
+                have_rowid = true
+            }
+        }
+    }
+    if !have_rowid {
+        let mx = sqlb.btree.max_rowid(mut store, tbl.rootpgno)?
+        rowid = if mx is .Some(m) { m + 1 } else { 1 }
+    }
+    // Build the record: the alias column stores NULL (serial 0) — the
+    // value lives in the rowid.
+    let empty: Vec<sqlb.value.Value> = []
+    let rec_vals: Vec<sqlb.value.Value> = []
+    let i: u64 = 0
+    while i < tbl.columns.len() {
+        if i.to_i64() == alias {
+            rec_vals.push(.Null)
+        } else {
+            let pos = slot[i]
+            if pos >= 0 {
+                let v = eval_expr(ins.values[pos.to_u64()], tbl, empty.view_of())?
+                rec_vals.push(sqlb.value.apply_affinity(v, tbl.columns[i].affinity))
+            } else {
+                rec_vals.push(.Null)
+            }
+        }
+        i += 1
+    }
+    let rec = sqlb.record.encode(rec_vals.view_of())
+    // UNIQUE pre-check BEFORE any write: a conflict fails the statement
+    // with the table and every index untouched (atomic error).
+    let ti: u64 = 0
+    while ti < tixs.len() {
+        let tix = tixs[ti].clone()
+        if tix.ix.unique && !tix.inert {
+            let krec = ix_key_rec(tix, rec_vals.view_of(), rowid)
+            let conf = sqlb.btree.index_unique_conflict(mut store, tix.ix.rootpgno, krec.view_of(), tix.ki.view_of())?
+            if conf is .Some(_) {
+                fail ExecError.UniqueConstraint { cols: sqlb.schema.index_cols_str(tix.ix) }
+            }
+        }
+        ti += 1
+    }
+    // REPLACE path: a duplicate rowid replaces the row — the old row's
+    // index entries go BEFORE the new ones are inserted (deleting after
+    // would remove the new entry when the key is unchanged).
+    let old = sqlb.btree.seek_ge(mut store, tbl.rootpgno, rowid)?
+    if old is .Some(o) {
+        if o.0 == rowid {
+            let ofields = sqlb.record.decode(o.1.view_of())?
+            let ti2: u64 = 0
+            while ti2 < tixs.len() {
+                let tix = tixs[ti2].clone()
+                if !tix.inert {
+                    let orec_ix = ix_key_rec(tix, ofields.view_of(), rowid)
+                    let _ = sqlb.btree.index_delete(mut store, tix.ix.rootpgno, orec_ix, tix.ki.view_of())?
+                }
+                ti2 += 1
+            }
+        }
+    }
+    let _ = sqlb.btree.insert(mut store, tbl.rootpgno, rowid, rec)?
+    // Index maintenance.
+    let ti3: u64 = 0
+    while ti3 < tixs.len() {
+        let tix = tixs[ti3].clone()
+        if !tix.inert {
+            let krec = ix_key_rec(tix, rec_vals.view_of(), rowid)
+            let _ = sqlb.btree.index_insert(mut store, tix.ix.rootpgno, krec, tix.ix.unique, tix.ki.view_of())?
+        }
+        ti3 += 1
+    }
+    return 1
+}
+
+/// Position of `col` in the SET list, or -1.
+priv fn set_position(set_col: [u64], col: u64) -> i64 {
+    let i: u64 = 0
+    while i < set_col.len() {
+        if set_col[i] == col {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    return -1
+}
+
+priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sqlb.parser.UpdateStmt, tixs: [TIndex]) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
+    // Resolve the SET targets.
+    let set_col: Vec<u64> = []
+    let set_expr: Vec<sqlb.parser.Expr> = []
+    for pair in upd.sets {
+        let ci = column_index(tbl, pair.0)
+        if ci is .None {
+            fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: pair.0.clone() }
+        }
+        set_col.push(ci ?? 0)
+        set_expr.push(pair.1.clone())
+    }
+    let alias = tbl.rowid_alias
+    let rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+    let row_total = rows.len()
+    // Decide up front whether to rebuild the indexes from the updated table
+    // instead of maintaining them row by row. A WHERE-less UPDATE that writes
+    // an indexed column of a set of non-unique indexes touches (nearly) every
+    // row, and per-row maintenance pays one index_delete — a whole-leaf
+    // rewrite — plus an index_insert per row. Rebuilding inserts once per row
+    // and skips the deletes entirely. Unique indexes keep the row-by-row path
+    // so their swap-conflict semantics (a new key meeting a not-yet-updated
+    // old key fails, matching SQLite) survive; an expression index is inert
+    // and never rebuilt.
+    let rebuild_early = false
+    if upd.where is .None {
+        let all_nonuniq = true
+        let set_hits_ix = false
+        let ti: u64 = 0
+        while ti < tixs.len() {
+            let t = tixs[ti].clone()
+            if !t.inert {
+                if t.ix.unique {
+                    all_nonuniq = false
+                }
+                let ci: u64 = 0
+                while ci < t.cidx.len() {
+                    let cc = t.cidx[ci]
+                    if cc >= 0 {
+                        let si: u64 = 0
+                        while si < set_col.len() {
+                            if set_col[si].to_i64() == cc {
+                                set_hits_ix = true
+                            }
+                            si += 1
+                        }
+                    }
+                    ci += 1
+                }
+            }
+            ti += 1
+        }
+        rebuild_early = all_nonuniq && set_hits_ix
+    }
+    let changes: u64 = 0
+    // Batched ops, rowid-ascending (the scan order): in-place rewrites are
+    // Some(rec), rowids vacated by a move are None. Moved rows insert after
+    // the batch, in scan order (last writer wins a collision).
+    let ops: Vec<(i64, Option<Vec<u8>>)> = []
+    let moved_rids: Vec<i64> = []
+    let moved_recs: Vec<Vec<u8>> = []
+    // Index ops, also in scan order: (index, old key rec, new key rec).
+    // Applied after the table batch, they make the same transitions a
+    // row-by-row application would — so unique conflicts match SQLite's
+    // (a swap UPDATE fails: the first row's new key meets the second
+    // row's not-yet-updated old key).
+    let ix_ops: Vec<(u64, Vec<u8>, Vec<u8>)> = []
+    for row_pack in rows {
+        let rowid = row_pack.0
+        let fields = sqlb.record.decode(row_pack.1.view_of())?
+        let row = row_values(tbl, fields.view_of(), rowid)
+        let hit = true
+        if upd.where is .Some(w) {
+            hit = where_matches(w, tbl, row.view_of())?
+        }
+        if !hit {
+            continue
+        }
+        let new_rowid = rowid
+        let rec_vals: Vec<sqlb.value.Value> = []
+        let i: u64 = 0
+        while i < tbl.columns.len() {
+            let s = set_position(set_col.view_of(), i)
+            if s >= 0 {
+                let v = eval_expr(set_expr[s.to_u64()], tbl, row.view_of())?
+                if i.to_i64() == alias {
+                    let av = sqlb.value.apply_affinity(v, sqlb.value.Affinity.Integer)
+                    if av is .Null {
+                        // SET id = NULL keeps the existing rowid (v1).
+                        rec_vals.push(.Null)
+                    } else {
+                        new_rowid = value_rowid(av)?
+                        rec_vals.push(.Null)
+                    }
+                } else {
+                    rec_vals.push(sqlb.value.apply_affinity(v, tbl.columns[i].affinity))
+                }
+            } else {
+                if i.to_i64() == alias {
+                    rec_vals.push(.Null)
+                } else if i < fields.len() {
+                    rec_vals.push(fields[i].clone())
+                } else {
+                    rec_vals.push(.Null)
+                }
+            }
+            i += 1
+        }
+        let new_rec = sqlb.record.encode(rec_vals.view_of())
+        if new_rowid != rowid {
+            ops.push((rowid, Option.None))
+            moved_rids.push(new_rowid)
+            moved_recs.push(new_rec)
+        } else {
+            ops.push((rowid, Option.Some(new_rec)))
+        }
+        // Index ops only when the rowid moved or an indexed column's
+        // stored value changed. Skipped entirely on the rebuild path (the
+        // rebuild re-derives every entry from the table, so these ops would
+        // be built and then discarded).
+        let touched = new_rowid != rowid && !rebuild_early
+        if !touched && !rebuild_early {
+            let ti: u64 = 0
+            while ti < tixs.len() {
+                let tix = tixs[ti].clone()
+                if !tix.inert {
+                    let k: u64 = 0
+                    while k < tix.cidx.len() {
+                        let c = tix.cidx[k]
+                        if c >= 0 {
+                            let cu = c.to_u64()
+                            let ov: sqlb.value.Value = if cu < fields.len() { fields[cu].clone() } else { .Null }
+                            let nv: sqlb.value.Value = if cu < rec_vals.len() { rec_vals[cu].clone() } else { .Null }
+                            if sqlb.value.compare(ov, nv) != .Equal {
+                                touched = true
+                            }
+                        }
+                        k += 1
+                    }
+                }
+                ti += 1
+            }
+        }
+        if touched {
+            let ti2: u64 = 0
+            while ti2 < tixs.len() {
+                let tix = tixs[ti2].clone()
+                if !tix.inert {
+                    let orec = ix_key_rec(tix, fields.view_of(), rowid)
+                    let nrec = ix_key_rec(tix, rec_vals.view_of(), new_rowid)
+                    ix_ops.push((ti2, orec, nrec))
+                }
+                ti2 += 1
+            }
+        }
+        changes += 1
+    }
+    // One walk rewrites every touched leaf; moved rows then insert.
+    if ops.len() > 0 {
+        let _ = sqlb.btree.apply_ops(mut store, tbl.rootpgno, ops)?
+    }
+    let d: u64 = 0
+    while d < moved_rids.len() {
+        let _ = sqlb.btree.insert(mut store, tbl.rootpgno, moved_rids[d], moved_recs[d].clone())?
+        d += 1
+    }
+    // Bulk index maintenance. When the update touches a large share of the
+    // rows and every touched index is non-unique, rebuilding each index from
+    // the updated table (one insert per row, no per-row delete) is far cheaper
+    // than delete+insert per row — index_delete rewrites a whole leaf per call.
+    // Unique indexes keep the row-by-row path so their swap-conflict semantics
+    // (a new key meeting a not-yet-updated old key fails, matching SQLite)
+    // are preserved.
+    let rebuild = rebuild_early || ix_ops.len() * 4 > row_total
+    if rebuild && !rebuild_early {
+        let k: u64 = 0
+        while k < ix_ops.len() {
+            if tixs[ix_ops[k].0].ix.unique {
+                rebuild = false
+            }
+            k += 1
+        }
+    }
+    if rebuild {
+        let table_rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+        let ti: u64 = 0
+        while ti < tixs.len() {
+            let tix = tixs[ti].clone()
+            if !tix.inert {
+                sqlb.btree.index_reset(mut store, tix.ix.rootpgno)?
+                let r: u64 = 0
+                while r < table_rows.len() {
+                    let fields = sqlb.record.decode(table_rows[r].1.view_of())?
+                    let krec = ix_key_rec(tix, fields.view_of(), table_rows[r].0)
+                    let _ = sqlb.btree.index_insert(mut store, tix.ix.rootpgno, krec, tix.ix.unique, tix.ki.view_of())?
+                    r += 1
+                }
+            }
+            ti += 1
+        }
+    } else {
+        let io: u64 = 0
+        while io < ix_ops.len() {
+            let op = ix_ops[io].clone()
+            let tix = tixs[op.0].clone()
+            let _ = sqlb.btree.index_delete(mut store, tix.ix.rootpgno, op.1, tix.ki.view_of())?
+            let (_, dup) = sqlb.btree.index_insert(mut store, tix.ix.rootpgno, op.2, tix.ix.unique, tix.ki.view_of())?
+            if dup is .Some(_) {
+                fail ExecError.UniqueConstraint { cols: sqlb.schema.index_cols_str(tix.ix) }
+            }
+            io += 1
+        }
+    }
+    return changes
+}
+
+priv fn exec_delete(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, del: sqlb.parser.DeleteStmt, tixs: [TIndex]) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
+    // Victims with their old field values (None only on the rowid-only
+    // fast path, which no index needs).
+    let victims: Vec<(i64, Option<Vec<sqlb.value.Value>>)> = []
+    let wopt = del.where.clone()
+    if wopt is .None && tixs.len() == 0 {
+        // Truncate optimization (SQLite delete.c): a WHERE-less, index-less
+        // DELETE FROM t frees the whole tree in one O(pages) walk instead of
+        // deleting row by row. The end state — empty root leaf, every old
+        // page on the freelist — is identical to the row-by-row path.
+        let n = sqlb.btree.truncate_table(mut store, tbl.rootpgno)?
+        return n
+    }
+    if wopt is .Some(w) {
+        let rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+        for row_pack in rows {
+            let rowid = row_pack.0
+            let fields = sqlb.record.decode(row_pack.1.view_of())?
+            let row = row_values(tbl, fields.view_of(), rowid)
+            let hit = where_matches(w, tbl, row.view_of())?
+            if hit {
+                victims.push((rowid, Option.Some(fields)))
+            }
+        }
+    }
+    if wopt is .None {
+        // Indexes need the old key records (the no-index case truncated above).
+        let rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+        for row_pack in rows {
+            let fields = sqlb.record.decode(row_pack.1.view_of())?
+            victims.push((row_pack.0, Option.Some(fields)))
+        }
+    }
+    // One batched walk deletes every victim leaf-by-leaf instead of
+    // rebuilding each touched page once per row.
+    let ops: Vec<(i64, Option<Vec<u8>>)> = []
+    let i: u64 = 0
+    while i < victims.len() {
+        ops.push((victims[i].0, Option.None))
+        i += 1
+    }
+    if ops.len() > 0 {
+        let _ = sqlb.btree.apply_ops(mut store, tbl.rootpgno, ops)?
+    }
+    // Index entries go after the table rows are gone; an entry that is
+    // somehow absent is ignored (a stale entry must not block a delete).
+    let vi: u64 = 0
+    while vi < victims.len() {
+        let vfields = victims[vi].1
+        if vfields is .Some(fs) {
+            let ti: u64 = 0
+            while ti < tixs.len() {
+                let tix = tixs[ti].clone()
+                if !tix.inert {
+                    let krec = ix_key_rec(tix, fs.view_of(), victims[vi].0)
+                    let _ = sqlb.btree.index_delete(mut store, tix.ix.rootpgno, krec, tix.ki.view_of())?
+                }
+                ti += 1
+            }
+        }
+        vi += 1
+    }
+    return victims.len()
+}
+
+// ---------------------------------------------------------------------------
+// entry point
+// ---------------------------------------------------------------------------
+
+/// Run one parsed statement. `sql` is the statement's original text —
+/// CREATE TABLE stores it verbatim in sqlite_master, as SQLite does.
+/// Returns the (possibly new) schema and the statement's result.
+pub fn execute(mut store: sqlb.store.Store, move schema: sqlb.schema.Schema, stmt: sqlb.parser.Stmt, sql: str) -> (sqlb.schema.Schema, StmtResult) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.schema.SchemaError, ExecError } {
+    if stmt is .CreateTable(ct) {
+        let s2 = sqlb.schema.create_table(mut store, move schema, ct, sql)?
+        return (s2, .Done)
+    }
+    if stmt is .CreateIndex(ci) {
+        let s2 = sqlb.schema.create_index(mut store, move schema, ci, sql)?
+        return (s2, .Done)
+    }
+    if stmt is .DropTable { name, if_exists } {
+        let s2 = sqlb.schema.drop_table(mut store, move schema, name, if_exists)?
+        return (s2, .Done)
+    }
+    if stmt is .DropIndex { name, if_exists } {
+        let s2 = sqlb.schema.drop_index(mut store, move schema, name, if_exists)?
+        return (s2, .Done)
+    }
+    if stmt is .Insert(ins) {
+        let tbl = table_of(schema, ins.table)?
+        let tixs = table_tindexes(schema, tbl)?
+        let n = exec_insert(mut store, tbl, ins, tixs.view_of())?
+        return (schema, .Changes(n))
+    }
+    if stmt is .Select(sel) {
+        let tbl = table_of(schema, sel.table)?
+        let tixs = table_tindexes(schema, tbl)?
+        let r = exec_select(mut store, tbl, sel, tixs.view_of())?
+        return (schema, r)
+    }
+    if stmt is .Update(upd) {
+        let tbl = table_of(schema, upd.table)?
+        let tixs = table_tindexes(schema, tbl)?
+        let n = exec_update(mut store, tbl, upd, tixs.view_of())?
+        return (schema, .Changes(n))
+    }
+    if stmt is .Delete(del) {
+        let tbl = table_of(schema, del.table)?
+        let tixs = table_tindexes(schema, tbl)?
+        let n = exec_delete(mut store, tbl, del, tixs.view_of())?
+        return (schema, .Changes(n))
+    }
+    // Transaction statements are handled by the db layer.
+    return (schema, .Done)
+}

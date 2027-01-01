@@ -1,0 +1,213 @@
+namespace sqlb.value
+
+// Reference vectors below were produced by the real SQLite 3.45.1 (via
+// Python's sqlite3 module) — see vendor/probe*.py. They are the contract.
+
+test "float text matches SQLite rendering" {
+    assert real_to_text(2.0) == "2.0"
+    assert real_to_text(1.5) == "1.5"
+    assert real_to_text(0.1) == "0.1"
+    assert real_to_text(0.5) == "0.5"
+    assert real_to_text(100.0) == "100.0"
+    assert real_to_text(-0.5) == "-0.5"
+    assert real_to_text(1.0 / 3.0) == "0.333333333333333"
+    assert real_to_text(1e15) == "1.0e+15"
+    assert real_to_text(1e21) == "1.0e+21"
+    assert real_to_text(1e100) == "1.0e+100"
+    assert real_to_text(1e300) == "1.0e+300"
+    assert real_to_text(1e-7) == "1.0e-07"
+    assert real_to_text(1e-308) == "1.0e-308"
+    assert real_to_text(3e-5) == "3.0e-05"
+    assert real_to_text(2.5e-10) == "2.5e-10"
+    assert real_to_text(0.0001) == "0.0001"
+    assert real_to_text(0.000123) == "0.000123"
+    assert real_to_text(1234567890123456.0) == "1.23456789012346e+15"
+    assert real_to_text(12345678901234567.0) == "1.23456789012346e+16"
+    assert real_to_text(123456789012345678.0) == "1.23456789012346e+17"
+    assert real_to_text(9007199254740993.0) == "9.00719925474099e+15"
+    assert real_to_text(1.7976931348623157e308) == "1.79769313486232e+308"
+    // The exact 15 digits of the denormal minimum, not the shortest repr.
+    assert real_to_text(5e-324) == "4.94065645841247e-324"
+    assert real_to_text(-0.0) == "0.0"
+    assert real_to_text(std.f64.INFINITY) == "Inf"
+    assert real_to_text(std.f64.NEG_INFINITY) == "-Inf"
+    assert real_to_text(std.f64.NAN) == "NaN"
+}
+
+test "affinity from declared type matches sqlite3AffinityType" {
+    assert affinity_of("") == Affinity.None
+    assert affinity_of("INT") == Affinity.Integer
+    assert affinity_of("INTEGER") == Affinity.Integer
+    assert affinity_of("integer") == Affinity.Integer
+    assert affinity_of("BIGINT") == Affinity.Integer
+    assert affinity_of("TINYINT") == Affinity.Integer
+    // INT wins even when it is not the whole name.
+    assert affinity_of("BLOBINT") == Affinity.Integer
+    assert affinity_of("VARCHAR(255)") == Affinity.Text
+    assert affinity_of("CHAR") == Affinity.Text
+    assert affinity_of("NCHAR(10)") == Affinity.Text
+    assert affinity_of("TEXT") == Affinity.Text
+    assert affinity_of("CLOB") == Affinity.Text
+    assert affinity_of("BLOB") == Affinity.None
+    assert affinity_of("REAL") == Affinity.Real
+    assert affinity_of("DOUBLE") == Affinity.Real
+    assert affinity_of("DOUBLE PRECISION") == Affinity.Real
+    assert affinity_of("FLOAT") == Affinity.Real
+    assert affinity_of("NUMERIC") == Affinity.Numeric
+    assert affinity_of("DECIMAL(10,5)") == Affinity.Numeric
+    assert affinity_of("BOOLEAN") == Affinity.Numeric
+    assert affinity_of("DATE") == Affinity.Numeric
+}
+
+test "write-path affinity matches reference inserts" {
+    // Every row below was inserted as text into all-affinity columns of a
+    // real SQLite and inspected via typeof()/value.
+    let i = Affinity.Integer
+    let n = Affinity.Numeric
+    let r = Affinity.Real
+    let t = Affinity.Text
+    let none = Affinity.None
+    assert apply_affinity(move .Text("  12  "), i) == .Int(12)
+    assert apply_affinity(move .Text(" 12abc"), i) == .Text(" 12abc")
+    assert apply_affinity(move .Text("12abc"), i) == .Text("12abc")
+    assert apply_affinity(move .Text("12."), i) == .Int(12)
+    assert apply_affinity(move .Text(".5"), i) == .Real(0.5)
+    assert apply_affinity(move .Text("+5"), i) == .Int(5)
+    assert apply_affinity(move .Text("-5"), i) == .Int(-5)
+    assert apply_affinity(move .Text("0x10"), i) == .Text("0x10")
+    assert apply_affinity(move .Text("1e5"), i) == .Int(100000)
+    assert apply_affinity(move .Text("inf"), i) == .Text("inf")
+    assert apply_affinity(move .Text("nan"), i) == .Text("nan")
+    assert apply_affinity(move .Text(""), i) == .Text("")
+    assert apply_affinity(move .Text("  "), i) == .Text("  ")
+    assert apply_affinity(move .Text("0777"), i) == .Int(777)
+    assert apply_affinity(move .Text("1.5e3"), i) == .Int(1500)
+    assert apply_affinity(move .Text("9223372036854775807"), i) == .Int(9223372036854775807)
+    assert apply_affinity(move .Text("9223372036854775808"), i) == .Real(9.223372036854776e18)
+    assert apply_affinity(move .Text("1.7976931348623157e309"), i) == .Real(std.f64.INFINITY)
+    assert apply_affinity(move .Text("-.0"), i) == .Int(0)
+    assert apply_affinity(move .Text("0.0"), i) == .Int(0)
+    // NUMERIC behaves like INTEGER for text.
+    assert apply_affinity(move .Text("1.5e3"), n) == .Int(1500)
+    assert apply_affinity(move .Text(".5"), n) == .Real(0.5)
+    // REAL affinity: exact-integer doubles store as integers (the IntReal
+    // rule), but integers beyond ±2^47-1 fold back to Real for storage.
+    assert apply_affinity(move .Real(1500.0), r) == .Int(1500)
+    assert apply_affinity(move .Real(2.0), r) == .Int(2)
+    assert apply_affinity(move .Real(1.5), r) == .Real(1.5)
+    assert apply_affinity(move .Real(140737488355327.0), r) == .Int(140737488355327)
+    assert apply_affinity(move .Real(140737488355328.0), r) == .Real(140737488355328.0)
+    assert apply_affinity(move .Text("1.5e3"), r) == .Int(1500)
+    // TEXT affinity stringifies numbers, keeps text and blobs.
+    assert apply_affinity(move .Int(7), t) == .Text("7")
+    assert apply_affinity(move .Real(1.5), t) == .Text("1.5")
+    assert apply_affinity(move .Real(2.0), t) == .Text("2.0")
+    assert apply_affinity(move .Text("7"), t) == .Text("7")
+    assert apply_affinity(move .Blob(b"AB"), t) == .Blob(b"AB")
+    // No affinity: nothing changes.
+    assert apply_affinity(move .Text("5"), none) == .Text("5")
+    assert apply_affinity(move .Real(2.0), none) == .Real(2.0)
+    assert apply_affinity(move .Int(1), none) == .Int(1)
+}
+
+test "read-path affinity reals REAL columns" {
+    assert apply_read_affinity(.Int(1500), Affinity.Real) == .Real(1500.0)
+    assert apply_read_affinity(.Int(1500), Affinity.Integer) == .Int(1500)
+    assert apply_read_affinity(.Int(1500), Affinity.Numeric) == .Int(1500)
+    assert apply_read_affinity(.Real(1.5), Affinity.Real) == .Real(1.5)
+    assert apply_read_affinity(.Text("x"), Affinity.Real) == .Text("x")
+}
+
+test "comparison follows BINARY collation ordering" {
+    assert compare(.Null, .Null) == .Equal
+    assert compare(.Null, .Int(0)) == .Less
+    assert compare(.Int(-1), .Null) == .Greater
+    assert compare(.Int(1), .Real(1.0)) == .Equal
+    assert compare(.Real(1.0), .Int(1)) == .Equal
+    assert compare(.Int(1), .Real(1.5)) == .Less
+    assert compare(.Real(1.5), .Int(1)) == .Greater
+    assert compare(.Int(9223372036854775807), .Real(1e18)) == .Greater
+    assert compare(.Real(1e18), .Int(9223372036854775807)) == .Less
+    assert compare(.Int(5), .Text("4")) == .Less
+    assert compare(.Text("a"), .Blob(b"a")) == .Less
+    assert compare(.Text("abc"), .Text("abd")) == .Less
+    assert compare(.Text("abd"), .Text("abc")) == .Greater
+    assert compare(.Text("Z"), .Text("a")) == .Less
+    assert compare(.Text("abc"), .Text("abc")) == .Equal
+    assert compare(.Blob(b"a"), .Blob(b"b")) == .Less
+    assert compare(.Blob(b"a"), .Blob(b"aa")) == .Less
+    assert compare(.Blob(b""), .Blob(b"")) == .Equal
+    // NaN policy: equal to itself, less than numbers.
+    assert compare(.Real(std.f64.NAN), .Real(std.f64.NAN)) == .Equal
+    assert compare(.Real(std.f64.NAN), .Int(0)) == .Less
+    assert compare(.Int(0), .Real(std.f64.NAN)) == .Greater
+    // Multi-byte UTF-8 compares by bytes: "\u{e9}" is 0xC3 0xA9, above 'z'.
+    assert compare(.Text("\u{e9}"), .Text("z")) == .Greater
+    assert compare(.Text("\u{e9}"), .Text("\u{ea}")) == .Less
+}
+
+test "number parsing matches AtoF/Atoi64 semantics" {
+    assert atof_full("  12  ") == .Some(12.0)
+    assert atof_full("12abc") == .None
+    assert atof_full("12.") == .Some(12.0)
+    assert atof_full(".5") == .Some(0.5)
+    assert atof_full("+5") == .Some(5.0)
+    assert atof_full("1e5") == .Some(100000.0)
+    assert atof_full("0x10") == .None
+    assert atof_full("inf") == .None
+    assert atof_full("") == .None
+    assert atof_full("-.0") == .Some(-0.0)
+    assert atof_prefix("12abc") == .Some(12.0)
+    assert atof_prefix("abc") == .None
+    assert atof_prefix("  7.5x") == .Some(7.5)
+    assert atoi64_prefix("12abc") == .Some(12)
+    assert atoi64_prefix("  -7 ") == .Some(-7)
+    assert atoi64_prefix("") == .None
+    assert atoi64_prefix("abc") == .None
+    assert atoi64_prefix("9223372036854775808") == .Some(9223372036854775807)
+    assert atoi64_prefix("-9223372036854775809") == .Some(-9223372036854775808)
+}
+
+test "casts match the reference implementation" {
+    assert cast_to_integer(.Text("12abc")) == .Int(12)
+    assert cast_to_integer(.Text("  7 ")) == .Int(7)
+    assert cast_to_integer(.Text("1e3")) == .Int(1)
+    assert cast_to_integer(.Text("0x10")) == .Int(0)
+    assert cast_to_integer(.Text("inf")) == .Int(0)
+    assert cast_to_integer(.Text("")) == .Int(0)
+    assert cast_to_integer(.Real(1.9)) == .Int(1)
+    assert cast_to_integer(.Real(-1.9)) == .Int(-1)
+    assert cast_to_integer(.Null) == .Null
+    assert cast_to_real(.Text("inf")) == .Real(0.0)
+    assert cast_to_real(.Text("12abc")) == .Real(12.0)
+    assert cast_to_real(.Int(3)) == .Real(3.0)
+    assert cast_to_real(.Null) == .Null
+    assert cast_to_text(.Real(2.0)) == .Text("2.0")
+    assert cast_to_text(.Int(-3)) == .Text("-3")
+    assert cast_to_text(.Blob(b"A")) == .Text("A")
+    assert cast_to_text(.Null) == .Null
+    assert cast_to_blob(.Text("AB")) == .Blob(b"AB")
+    assert cast_to_blob(.Int(65)) == .Blob(b"65")
+    assert cast_to_blob(.Null) == .Null
+    assert cast_to_numeric(.Text("1.5e3")) == .Int(1500)
+    assert cast_to_numeric(.Text("12abc")) == .Int(12)
+    assert cast_to_numeric(.Text(".5")) == .Real(0.5)
+    assert cast_to_numeric(.Text("1.9")) == .Real(1.9)
+    assert cast_to_numeric(.Text("inf")) == .Int(0)
+    assert cast_to_numeric(.Null) == .Null
+}
+
+test "type names and rendering" {
+    assert type_name(.Null) == "null"
+    assert type_name(.Int(0)) == "integer"
+    assert type_name(.Real(0.0)) == "real"
+    assert type_name(.Text("")) == "text"
+    assert type_name(.Blob([])) == "blob"
+    assert value_to_text(.Null) == ""
+    assert value_to_text(.Blob(b"\xff\xfe")) == "\u{fffd}\u{fffd}"
+    assert value_display(.Null) == ""
+    assert value_display(.Blob(b"\x01AB")) == "x'014142'"
+    assert value_display(.Int(-2)) == "-2"
+    assert int_to_text(0) == "0"
+    assert int_to_text(-9223372036854775808) == "-9223372036854775808"
+}

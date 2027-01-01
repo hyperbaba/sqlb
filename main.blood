@@ -1,0 +1,258 @@
+namespace sqlb
+
+// The sqlb command-line interface, after the sqlite3 shell:
+//
+//   sqlb <database> <sql>...   run the SQL (joined with spaces) and print
+//                              query results, then exit;
+//   sqlb <database>            interactive REPL: statements end at a
+//                              top-level ';' (quotes and comments aware),
+//                              Ctrl-D exits.
+//
+// Output matches the shell's default list mode: one row per line, values
+// separated by '|', NULL empty. DML prints nothing (use SELECT to see
+// state). Errors go to stderr; the REPL keeps going after one.
+//
+// Everything is autocommitted as it runs, so the CLI never needs an
+// explicit close: a BEGIN ... without COMMIT at REPL exit is rolled back,
+// exactly like the shell.
+
+const USAGE: str = "usage: sqlb <database> [<sql>...]\n  run <sql> against <database> and print results;\n  with no <sql>, start an interactive prompt.\n"
+
+priv fn err_out(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Error: ${msg}")
+}
+
+/// Write the pending output buffer in one syscall and clear it. Row
+/// output is batched like this so a big SELECT is one write, not one
+/// per row (a 20k-row scan was 20k syscalls before this).
+priv fn flush_out(mut out: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !out.is_empty() {
+        std.sys.Stdio.write_out(out.view_of())?
+        out.clear()
+    }
+}
+
+/// True when stdin looks like a terminal, so prompts make sense. A tty
+/// is a character device; the low mode bits carry the file type on Linux
+/// (S_IFCHR = 0o20000, mask 0o170000). When stdin cannot be stat'ed we
+/// assume interactive — prompts are cosmetic, silence is not.
+priv fn stdin_is_tty() -> bool needs { std.sys.Fs } {
+    let st = std.sys.Stdio.stdin_stat()
+    if st is .Some(s) {
+        return (s.mode & 61440) == 8192
+    }
+    return true
+}
+
+/// Append one statement's result to the output buffer: rows one per
+/// line, '|' separated, NULL empty, blobs as x'..'. Changes/Done append
+/// nothing, like the shell.
+priv fn print_result(r: sqlb.exec.StmtResult, mut out: std.bytes.Bytes) {
+    if r is sqlb.exec.StmtResult.Rows(_, rows) {
+        let i: u64 = 0
+        while i < rows.len() {
+            let j: u64 = 0
+            while j < rows[i].len() {
+                if j > 0 {
+                    out.push_str("|")
+                }
+                out.push_str(sqlb.value.value_display(rows[i][j].clone()))
+                j += 1
+            }
+            out.push_str("\n")
+            i += 1
+        }
+    }
+}
+
+/// Open the database, turning the errors a user can actually cause into
+/// friendly messages. Returns None (having printed why) when the file
+/// cannot be opened.
+priv fn open_db(path: str) -> Option<sqlb.db.Db> needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
+    try { Option.Some(sqlb.db.Db.open(path)?) } catch {
+        sqlb.store.StoreError.NotADatabase => { err_out("file is not a database: ${path}"); Option.None },
+        sqlb.store.StoreError.Corrupted { what } => { err_out("database corrupted: ${what}"); Option.None },
+        sqlb.store.StoreError.BadPageSize { size } => { err_out("bad page size: ${size}"); Option.None },
+        sqlb.store.StoreError.BadEncoding { enc } => { err_out("bad text encoding: ${enc}"); Option.None },
+        sqlb.store.StoreError.WalUnsupported { version } => { err_out("WAL mode not supported (version ${version})"); Option.None },
+        sqlb.parser.ParseError.Unexpected { found } => { err_out("schema parse error near ${found}"); Option.None },
+        sqlb.parser.ParseError.Eof => { err_out("schema parse error: unexpected end of input"); Option.None },
+        sqlb.parser.ParseError.Unsupported { what } => { err_out("unsupported schema: ${what}"); Option.None },
+        sqlb.schema.SchemaError.Malformed { what } => { err_out("malformed schema: ${what}"); Option.None },
+        sqlb.schema.SchemaError.TableExists { name } => { err_out("table ${name} already exists"); Option.None },
+        sqlb.schema.SchemaError.NoSuchTable { name } => { err_out("no such table: ${name}"); Option.None },
+        sqlb.schema.SchemaError.IndexExists { name } => { err_out("index ${name} already exists"); Option.None },
+        sqlb.schema.SchemaError.NoSuchIndex { name } => { err_out("no such index: ${name}"); Option.None },
+        sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); Option.None },
+        sqlb.schema.SchemaError.Unsupported { what } => { err_out("unsupported schema: ${what}"); Option.None },
+        _ => { err_out("cannot open database"); Option.None }
+    }
+}
+
+/// Run one script text: execute it, print the results, and report success
+/// as 0 or failure as 1 (the error itself is already printed). Used by
+/// both the one-shot path and the REPL's per-statement runs.
+priv fn run_catched(mut db: sqlb.db.Db, text: str, mut out: std.bytes.Bytes) -> u64 needs { std.os.Libc, std.os.FdAtSys, std.sys.Stdio } {
+    let failed = false
+    let results = db.run_script(text) catch {
+        sqlb.exec.ExecError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
+        sqlb.exec.ExecError.NoSuchColumn { table, column } => { err_out("no such column: ${table}.${column}"); failed = true; [] },
+        sqlb.exec.ExecError.ValuesMismatch { table } => { err_out("wrong number of values for table ${table}"); failed = true; [] },
+        sqlb.exec.ExecError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); failed = true; [] },
+        sqlb.exec.ExecError.NoTransaction => { err_out("no transaction is active"); failed = true; [] },
+        sqlb.exec.ExecError.TransactionActive => { err_out("transaction is already active"); failed = true; [] },
+        sqlb.exec.ExecError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
+        sqlb.parser.ParseError.Unexpected { found } => { err_out("syntax error near ${found}"); failed = true; [] },
+        sqlb.parser.ParseError.Eof => { err_out("unexpected end of input"); failed = true; [] },
+        sqlb.parser.ParseError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
+        sqlb.schema.SchemaError.Malformed { what } => { err_out("malformed schema: ${what}"); failed = true; [] },
+        sqlb.schema.SchemaError.TableExists { name } => { err_out("table ${name} already exists"); failed = true; [] },
+        sqlb.schema.SchemaError.NoSuchTable { name } => { err_out("no such table: ${name}"); failed = true; [] },
+        sqlb.schema.SchemaError.IndexExists { name } => { err_out("index ${name} already exists"); failed = true; [] },
+        sqlb.schema.SchemaError.NoSuchIndex { name } => { err_out("no such index: ${name}"); failed = true; [] },
+        sqlb.schema.SchemaError.UniqueConstraint { cols } => { err_out("UNIQUE constraint failed: ${cols}"); failed = true; [] },
+        sqlb.schema.SchemaError.Unsupported { what } => { err_out("unsupported: ${what}"); failed = true; [] },
+        sqlb.store.StoreError.NotADatabase => { err_out("file is not a database"); failed = true; [] },
+        sqlb.store.StoreError.Corrupted { what } => { err_out("database corrupted: ${what}"); failed = true; [] },
+        sqlb.store.StoreError.BadPageSize { size } => { err_out("bad page size: ${size}"); failed = true; [] },
+        sqlb.store.StoreError.BadEncoding { enc } => { err_out("bad text encoding: ${enc}"); failed = true; [] },
+        sqlb.store.StoreError.WalUnsupported { version } => { err_out("WAL mode not supported (version ${version})"); failed = true; [] },
+        sqlb.btree.BTreeError.Corrupted { what } => { err_out("corrupted b-tree: ${what}"); failed = true; [] },
+        sqlb.btree.BTreeError.Overfull => { err_out("b-tree page overfull"); failed = true; [] },
+        sqlb.record.RecordError.Truncated => { err_out("truncated record"); failed = true; [] },
+        sqlb.record.RecordError.BadHeader => { err_out("bad record header"); failed = true; [] },
+        sqlb.record.RecordError.BadText => { err_out("bad record text"); failed = true; [] },
+        sqlb.varint.VarintError.Truncated => { err_out("truncated varint"); failed = true; [] },
+        _ => { err_out("internal error"); failed = true; [] }
+    }
+    if failed {
+        return 1
+    }
+    let i: u64 = 0
+    while i < results.len() {
+        print_result(results[i], mut out)
+        i += 1
+    }
+    return 0
+}
+
+/// Read one line of stdin (newline stripped). `carry` holds unread bytes
+/// between calls and `start` is the offset of the first unread byte, so
+/// consuming a line never copies the buffer — a big piped script is
+/// scanned in place and compacted only when a read is actually needed
+/// (per-line copying made large pipes O(n^2)). None means end of input.
+priv fn read_line(mut carry: std.bytes.Bytes, mut start: u64) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let nl = std.bytes.find_byte_opt(carry.view_range(start, carry.len()), 10)
+        if nl is .Some(off) {
+            let i = start + off
+            let line = std.text.from_utf8_lossy(carry.view_range(start, i))
+            start = i + 1
+            return .Some(line)
+        }
+        if start > 0 {
+            // Compact: move the unread remainder to the front before the
+            // next read appends.
+            let rest = carry.view_range(start, carry.len()).to_vec()
+            carry = std.bytes.Bytes.from_vec(rest)
+            start = 0
+        }
+        let n = std.sys.Stdio.read_in(mut carry)?
+        if n == 0 {
+            if start >= carry.len() {
+                return .None
+            }
+            // Final, unterminated line at EOF. Hand it back AND drop the
+            // buffer: leaving it would make the next call see start < len and
+            // return the same bytes again forever (a script whose last line
+            // lacks a trailing newline would loop on that statement).
+            let s = std.text.from_utf8_lossy(carry.view_range(start, carry.len()))
+            carry = std.bytes.Bytes.new()
+            start = 0
+            return .Some(s)
+        }
+    }
+}
+
+/// The interactive prompt: accumulate lines until a statement is complete
+/// (a top-level ';' outside any quote or comment), run it, print, repeat.
+/// An unterminated statement at Ctrl-D still runs. Prompts and row output
+/// are buffered: a tty gets the prompt flushed before each blocking read;
+/// a pipe gets no prompts at all and one write per big output burst.
+priv fn repl(mut db: sqlb.db.Db) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError } {
+    let tty = stdin_is_tty()
+    let pending: str = ""
+    let carry = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let out = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        if tty {
+            if pending.is_empty() {
+                out.push_str("Enter ")
+            } else {
+                out.push_str("   ...> ")
+            }
+            flush_out(mut out)?
+        }
+        let line_o = read_line(mut carry, mut start)?
+        if line_o is .None {
+            if !pending.trim().is_empty() {
+                run_catched(mut db, pending, mut out)
+            }
+            if tty {
+                out.push_str("\n")
+            }
+            done = true
+        }
+        if line_o is .Some(line) {
+            pending.push(line)
+            pending.push("\n")
+            if sqlb.db.stmt_complete(pending) {
+                run_catched(mut db, pending, mut out)
+                pending = ""
+                if out.len() > 65536 {
+                    flush_out(mut out)?
+                }
+            }
+        }
+    }
+    flush_out(mut out)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError } {
+    let args = std.os.args()
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 1
+    }
+    let path = args[0]
+    let text: str = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if i > 1 {
+            text.push(" ")
+        }
+        text.push(args[i])
+        i += 1
+    }
+    let interactive = args.len() == 1
+    let db_o = open_db(path)
+    if db_o is .None {
+        return 1
+    }
+    if db_o is .Some(db) {
+        if interactive {
+            repl(mut db)?
+        } else {
+            let out = std.bytes.Bytes.new()
+            let code = run_catched(mut db, text, mut out)
+            flush_out(mut out)?
+            if code != 0 {
+                return 1
+            }
+        }
+        sqlb.db.Db.close(move db)?
+    }
+    return 0
+}

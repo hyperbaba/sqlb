@@ -1,0 +1,1110 @@
+namespace sqlb.parser
+
+// The hand-written recursive-descent parser (parse.y's LALR tables become
+// plain functions here). It produces the same statement shapes the executor
+// consumes; v1 covers the ARCHITECTURE.md scope:
+//
+//   CREATE TABLE / DROP TABLE / INSERT (single-row VALUES) /
+//   SELECT (columns or *, WHERE, ORDER BY, LIMIT/OFFSET) / UPDATE / DELETE /
+//   BEGIN / COMMIT (END) / ROLLBACK
+//
+// Deliberate v1 limits (all fail with ParseError.Unsupported, never a
+// silent misread): multi-row INSERT, INSERT ... SELECT, expression select
+// items and AS aliases, joins, GROUP BY, aggregates, DISTINCT, arithmetic
+// inside expressions (WHERE/SET compare literals and column names),
+// DEFAULT values beyond literals, generated columns, STRICT tables.
+//
+// The sqlite_master `sql` column is re-parsed through parse_one, so foreign
+// (real-SQLite) schemas load through exactly the same code path.
+
+@derive(Eq, Show)
+pub enum ParseError {
+    Unexpected { found: str }
+    Eof
+    Unsupported { what: str }
+}
+
+@derive(Eq, Copy)
+pub enum CmpOp {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+}
+
+@derive(Eq)
+pub enum Expr {
+    Literal(sqlb.value.Value)
+    Column(str)
+    Not(Expr)
+    And(Expr, Expr)
+    Or(Expr, Expr)
+    Cmp(CmpOp, Expr, Expr)
+}
+
+@derive(Eq)
+pub enum SelectCol {
+    Star
+    Name(str)
+}
+
+@derive(Eq)
+pub struct OrderBy {
+    col: str
+    desc: bool
+}
+
+@derive(Eq)
+pub struct ColumnDef {
+    name: str
+    declared: str
+    primary_key: bool
+    pk_desc: bool
+    not_null: bool
+    unique: bool
+    /// The column's COLLATE name as written ("" = none → BINARY).
+    collate: str
+}
+
+/// One column of an index key: a UNIQUE/PRIMARY KEY column list or a
+/// CREATE INDEX sortlist item. `expr` marks expression items (lower(a),
+/// (a+b)) — v1 parses and stores them but never maintains or narrows on
+/// them. `collate` is the collation name as written ("" = inherit the
+/// column's, itself defaulting to BINARY); `desc` the sort direction.
+@derive(Eq)
+pub struct IndexCol {
+    col: str
+    collate: str
+    desc: bool
+    expr: bool
+}
+
+@derive(Eq)
+pub enum TableConstraint {
+    PrimaryKey { cols: Vec<IndexCol> }
+    Unique { cols: Vec<IndexCol> }
+    Check
+}
+
+@derive(Eq)
+pub struct CreateTable {
+    name: str
+    if_not_exists: bool
+    without_rowid: bool
+    strict: bool
+    columns: Vec<ColumnDef>
+    constraints: Vec<TableConstraint>
+}
+
+/// CREATE [UNIQUE] INDEX name ON table (sortlist) [WHERE expr]
+///
+/// Sortlist items are column names or expressions with optional COLLATE /
+/// ASC / DESC (any order, last direction wins). v1 deviations: a WHERE
+/// (partial) predicate is accepted but the index is maintained over ALL
+/// rows (a safe superset — the executor re-filters), and expression items
+/// are never maintained or used for narrowing.
+@derive(Eq)
+pub struct CreateIndex {
+    name: str
+    table: str
+    cols: Vec<IndexCol>
+    unique: bool
+    if_not_exists: bool
+    partial: bool
+}
+
+@derive(Eq)
+pub struct InsertStmt {
+    table: str
+    columns: Vec<str>
+    values: Vec<Expr>
+}
+
+@derive(Eq)
+pub struct SelectStmt {
+    columns: Vec<SelectCol>
+    table: str
+    where: Option<Expr>
+    order: Option<OrderBy>
+    limit: Option<i64>
+    offset: Option<i64>
+}
+
+@derive(Eq)
+pub struct UpdateStmt {
+    table: str
+    sets: Vec<(str, Expr)>
+    where: Option<Expr>
+}
+
+@derive(Eq)
+pub struct DeleteStmt {
+    table: str
+    where: Option<Expr>
+}
+
+@derive(Eq)
+pub enum Stmt {
+    CreateTable(CreateTable)
+    CreateIndex(CreateIndex)
+    DropTable { name: str, if_exists: bool }
+    DropIndex { name: str, if_exists: bool }
+    Insert(InsertStmt)
+    Select(SelectStmt)
+    Update(UpdateStmt)
+    Delete(DeleteStmt)
+    Begin
+    Commit
+    Rollback
+}
+
+// ---------------------------------------------------------------------------
+// token cursor
+// ---------------------------------------------------------------------------
+
+priv struct P {
+    toks: Vec<sqlb.lexer.Tok>
+    pos: u64
+}
+
+priv fn kw_eq(found: str, kw: str) -> bool {
+    std.text.ascii_lower_str(found) == kw
+}
+
+priv fn tok_desc(t: sqlb.lexer.Tok) -> str {
+    if t is .End {
+        return "end of input"
+    }
+    if t is .Name(s) {
+        return "\"${s}\""
+    }
+    if t is .Punct(c) {
+        return "'${std.text.from_scalar(c.to_u32())}'"
+    }
+    if t is .Op(s) {
+        return "'${s}'"
+    }
+    "a literal"
+}
+
+priv fn lex_desc(e: sqlb.lexer.LexError) -> str {
+    if e is .Unterminated { what } {
+        return "unterminated ${what}"
+    }
+    if e is .Unexpected { byte, at } {
+        return "byte ${byte} at offset ${at}"
+    }
+    if e is .NumberOverflow { text } {
+        return "number ${text} out of range"
+    }
+    "bad blob literal"
+}
+
+// Keywords that may never be consumed as part of a declared type name.
+priv fn constraint_kw(s: str) -> bool {
+    let l = std.text.ascii_lower_str(s)
+    l == "primary" || l == "not" || l == "unique" || l == "default" || l == "check"
+        || l == "collate" || l == "references" || l == "constraint" || l == "autoincrement"
+        || l == "generated" || l == "as" || l == "on" || l == "deferrable" || l == "initially"
+}
+
+priv fn P.peek(p: P) -> sqlb.lexer.Tok {
+    p.toks[p.pos].clone()
+}
+
+priv fn P.at_end(p: P) -> bool {
+    p.toks[p.pos] is .End
+}
+
+priv fn P.bump(mut p: P) {
+    p.pos += 1
+}
+
+/// True when the token `off` positions ahead is the keyword `kw`.
+priv fn P.ahead_kw(p: P, off: u64, kw: str) -> bool {
+    let i = p.pos + off
+    if i >= p.toks.len() {
+        return false
+    }
+    if p.toks[i] is .Name(s) {
+        return kw_eq(s, kw)
+    }
+    return false
+}
+
+priv fn P.ahead_punct(p: P, off: u64, c: u8) -> bool {
+    let i = p.pos + off
+    if i >= p.toks.len() {
+        return false
+    }
+    if p.toks[i] is .Punct(x) {
+        return x == c
+    }
+    return false
+}
+
+priv fn P.accept_kw(mut p: P, kw: str) -> bool {
+    if p.toks[p.pos] is .Name(s) && kw_eq(s, kw) {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+priv fn P.expect_kw(mut p: P, kw: str) fails { ParseError } {
+    let t = p.toks[p.pos].clone()
+    if t is .Name(s) && kw_eq(s, kw) {
+        p.pos += 1
+        return
+    }
+    if t is .End {
+        fail ParseError.Eof
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+priv fn P.accept_punct(mut p: P, c: u8) -> bool {
+    if p.toks[p.pos] is .Punct(x) && x == c {
+        p.pos += 1
+        return true
+    }
+    return false
+}
+
+priv fn P.expect_punct(mut p: P, c: u8) fails { ParseError } {
+    let t = p.toks[p.pos].clone()
+    if t is .Punct(x) && x == c {
+        p.pos += 1
+        return
+    }
+    if t is .End {
+        fail ParseError.Eof
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+priv fn P.expect_name(mut p: P) -> str fails { ParseError } {
+    let t = p.toks[p.pos].clone()
+    if t is .Name(s) {
+        p.pos += 1
+        return s.clone()
+    }
+    if t is .End {
+        fail ParseError.Eof
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+/// Skip a balanced (...) group, starting at its '('.
+priv fn P.skip_parens(mut p: P) fails { ParseError } {
+    p.expect_punct('(')?
+    let depth: u64 = 1
+    while depth > 0 {
+        let t = p.toks[p.pos].clone()
+        if t is .End {
+            fail ParseError.Eof
+        }
+        if t is .Punct('(') {
+            depth += 1
+        }
+        if t is .Punct(')') {
+            depth -= 1
+        }
+        p.pos += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// expressions
+// ---------------------------------------------------------------------------
+
+priv fn P.peek_cmp_op(p: P) -> Option<CmpOp> {
+    let t = p.toks[p.pos]
+    if t is .Punct(c) {
+        if c == '=' {
+            return .Some(.Eq)
+        }
+        if c == '<' {
+            return .Some(.Lt)
+        }
+        if c == '>' {
+            return .Some(.Gt)
+        }
+        return .None
+    }
+    if t is .Op(s) {
+        if s == "=" || s == "==" {
+            return .Some(.Eq)
+        }
+        if s == "!=" || s == "<>" {
+            return .Some(.Ne)
+        }
+        if s == "<=" {
+            return .Some(.Le)
+        }
+        if s == ">=" {
+            return .Some(.Ge)
+        }
+    }
+    return .None
+}
+
+/// An operand: literal (with optional sign), NULL/TRUE/FALSE, or a column
+/// name. v1 has no arithmetic, so no parentheses or binary operators here.
+priv fn P.parse_operand(mut p: P) -> Expr fails { ParseError } {
+    let neg = false
+    if p.accept_punct('-') {
+        neg = true
+    } else {
+        p.accept_punct('+')
+    }
+    let t = p.toks[p.pos].clone()
+    if t is .Integer(i) {
+        p.pos += 1
+        let v = if neg { 0 - i } else { i }
+        return .Literal(.Int(v))
+    }
+    if t is .Float(f) {
+        p.pos += 1
+        let v = if neg { 0.0 - f } else { f }
+        return .Literal(.Real(v))
+    }
+    if t is .Str(b) {
+        p.pos += 1
+        return .Literal(.Text(std.text.from_utf8_lossy(b.view_of())))
+    }
+    if t is .Blob(b) {
+        p.pos += 1
+        return .Literal(.Blob(b.clone()))
+    }
+    if t is .Name(s) {
+        p.pos += 1
+        if kw_eq(s, "null") {
+            return .Literal(.Null)
+        }
+        if kw_eq(s, "true") {
+            return .Literal(.Int(1))
+        }
+        if kw_eq(s, "false") {
+            return .Literal(.Int(0))
+        }
+        return .Column(s.clone())
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+priv fn P.parse_primary(mut p: P) -> Expr fails { ParseError } {
+    let left = p.parse_operand()?
+    let op = p.peek_cmp_op()
+    if op is .Some(o) {
+        p.pos += 1
+        let right = p.parse_operand()?
+        return .Cmp(o, left, right)
+    }
+    return left
+}
+
+priv fn P.parse_not(mut p: P) -> Expr fails { ParseError } {
+    if p.accept_kw("not") {
+        return .Not(p.parse_not()?)
+    }
+    return p.parse_primary()?
+}
+
+priv fn P.parse_and(mut p: P) -> Expr fails { ParseError } {
+    let left = p.parse_not()?
+    while p.accept_kw("and") {
+        let right = p.parse_not()?
+        left = .And(left, right)
+    }
+    return left
+}
+
+priv fn P.parse_expr(mut p: P) -> Expr fails { ParseError } {
+    let left = p.parse_and()?
+    while p.accept_kw("or") {
+        let right = p.parse_and()?
+        left = .Or(left, right)
+    }
+    return left
+}
+
+// ---------------------------------------------------------------------------
+// statements
+// ---------------------------------------------------------------------------
+
+priv fn P.parse_create(mut p: P) -> Stmt fails { ParseError } {
+    p.expect_kw("create")?
+    // CREATE [UNIQUE] INDEX ... vs CREATE TABLE ...
+    let unique = false
+    if p.ahead_kw(0, "unique") {
+        unique = true
+        p.pos += 1
+    }
+    if unique || p.ahead_kw(0, "index") {
+        // Whether or not UNIQUE preceded, the cursor now sits on "index".
+        p.expect_kw("index")?
+        let if_not_exists = false
+        if p.ahead_kw(0, "if") && p.ahead_kw(1, "not") && p.ahead_kw(2, "exists") {
+            p.pos += 3
+            if_not_exists = true
+        }
+        let name = p.expect_name()?
+        p.expect_kw("on")?
+        let table = p.expect_name()?
+        p.expect_punct('(')?
+        let cols: Vec<IndexCol> = []
+        loop {
+            // A bare-column item is a name followed by COLLATE/ASC/DESC,
+            // ',', or the sortlist's closing ')'; anything else is an
+            // expression, skipped to the first depth-0 terminator.
+            let t0 = p.peek()
+            if t0 is .Name(s0)
+                && (p.ahead_kw(1, "collate") || p.ahead_kw(1, "asc") || p.ahead_kw(1, "desc")
+                    || p.ahead_punct(1, ',') || p.ahead_punct(1, ')')) {
+                p.pos += 1
+                let (collate, desc) = p.parse_sort_extras()?
+                cols.push(IndexCol { col: s0, collate: collate, desc: desc, expr: false })
+            } else {
+                let depth: u64 = 0
+                while !p.at_end() {
+                    let t = p.toks[p.pos].clone()
+                    if t is .Punct('(') {
+                        depth += 1
+                        p.pos += 1
+                        continue
+                    }
+                    if t is .Punct(')') && depth == 0 {
+                        break
+                    }
+                    if t is .Punct(')') {
+                        depth -= 1
+                        p.pos += 1
+                        continue
+                    }
+                    if t is .Punct(',') && depth == 0 {
+                        break
+                    }
+                    if depth == 0 && t is .Name(s1) {
+                        let l = std.text.ascii_lower_str(s1)
+                        if l == "collate" || l == "asc" || l == "desc" {
+                            break
+                        }
+                    }
+                    p.pos += 1
+                }
+                let (collate, desc) = p.parse_sort_extras()?
+                cols.push(IndexCol { col: "", collate: collate, desc: desc, expr: true })
+            }
+            if p.accept_punct(',') {
+                continue
+            }
+            break
+        }
+        p.expect_punct(')')?
+        // WHERE (partial index): v1 maintains the index over ALL rows — a
+        // safe superset, since range seeks skip the extra entries and the
+        // executor re-filters — so the predicate is skipped, not kept.
+        let partial = false
+        if p.accept_kw("where") {
+            while !p.at_end() {
+                let t = p.toks[p.pos].clone()
+                if t is .Punct(';') {
+                    break
+                }
+                p.pos += 1
+            }
+            partial = true
+        }
+        return .CreateIndex(CreateIndex {
+            name: name,
+            table: table,
+            cols: cols,
+            unique: unique,
+            if_not_exists: if_not_exists,
+            partial: partial,
+        })
+    }
+    p.expect_kw("table")?
+    let if_not_exists = false
+    if p.ahead_kw(0, "if") && p.ahead_kw(1, "not") && p.ahead_kw(2, "exists") {
+        p.pos += 3
+        if_not_exists = true
+    }
+    let name = p.expect_name()?
+    p.expect_punct('(')?
+    let columns: Vec<ColumnDef> = []
+    let constraints: Vec<TableConstraint> = []
+    loop {
+        // An optional CONSTRAINT <name> prefix may precede a table-level
+        // constraint; the name is accepted and dropped. The guard only
+        // fires when PRIMARY/UNIQUE/CHECK/FOREIGN follows, so a column
+        // named "constraint" still parses as a column.
+        if p.ahead_kw(0, "constraint")
+            && (p.ahead_kw(2, "primary") || p.ahead_kw(2, "unique") || p.ahead_kw(2, "check")
+                || p.ahead_kw(2, "foreign")) {
+            p.pos += 2
+        }
+        // Table-level constraints start with these keywords followed by
+        // '('; a column definition never does (its type is bare names).
+        if p.ahead_kw(0, "primary") && p.ahead_punct(2, '(') {
+            p.pos += 2
+            p.expect_punct('(')?
+            let cols = p.parse_index_col_list()?
+            p.expect_punct(')')?
+            p.skip_on_conflict()?
+            constraints.push(.PrimaryKey { cols: cols })
+        } else if p.ahead_kw(0, "unique") && p.ahead_punct(1, '(') {
+            p.pos += 1
+            p.expect_punct('(')?
+            let cols = p.parse_index_col_list()?
+            p.expect_punct(')')?
+            p.skip_on_conflict()?
+            constraints.push(.Unique { cols: cols })
+        } else if p.ahead_kw(0, "check") || p.ahead_kw(0, "foreign") {
+            // FOREIGN KEY and CHECK: parsed and ignored in v1. Stop before
+            // the ',' or ')' that ends the constraint.
+            while !p.at_end() {
+                let t = p.peek()
+                if t is .Punct(',') || t is .Punct(')') {
+                    break
+                }
+                if t is .Punct('(') {
+                    p.skip_parens()?
+                } else {
+                    p.pos += 1
+                }
+            }
+            constraints.push(.Check)
+        } else {
+            columns.push(p.parse_column()?)
+        }
+        if p.accept_punct(',') {
+            continue
+        }
+        break
+    }
+    p.expect_punct(')')?
+    // Table options: WITHOUT ROWID and STRICT, in any order, comma-separated.
+    let without_rowid = false
+    let strict = false
+    loop {
+        if p.accept_kw("without") {
+            p.expect_kw("rowid")?
+            without_rowid = true
+        } else if p.accept_kw("strict") {
+            strict = true
+        } else {
+            break
+        }
+        if !p.accept_punct(',') {
+            break
+        }
+    }
+    return .CreateTable(CreateTable {
+        name: name,
+        if_not_exists: if_not_exists,
+        without_rowid: without_rowid,
+        strict: strict,
+        columns: columns,
+        constraints: constraints,
+    })
+}
+
+/// The COLLATE / ASC / DESC suffixes of an index key column, in any order
+/// (last direction wins).
+priv fn P.parse_sort_extras(mut p: P) -> (str, bool) fails { ParseError } {
+    let collate = ""
+    let desc = false
+    loop {
+        if p.accept_kw("collate") {
+            collate = p.expect_name()?
+            continue
+        }
+        if p.accept_kw("asc") {
+            desc = false
+            continue
+        }
+        if p.accept_kw("desc") {
+            desc = true
+            continue
+        }
+        break
+    }
+    (collate, desc)
+}
+
+/// A UNIQUE/PRIMARY KEY column list: name [COLLATE x] [ASC|DESC] in any
+/// order, comma separated.
+priv fn P.parse_index_col_list(mut p: P) -> Vec<IndexCol> fails { ParseError } {
+    let cols: Vec<IndexCol> = []
+    loop {
+        let cname = p.expect_name()?
+        let (collate, desc) = p.parse_sort_extras()?
+        cols.push(IndexCol { col: cname, collate: collate, desc: desc, expr: false })
+        if p.accept_punct(',') {
+            continue
+        }
+        break
+    }
+    cols
+}
+
+/// ON CONFLICT <resolve-type>: accepted and ignored in v1 — conflict
+/// resolution is ABORT-only (a violation fails the statement).
+priv fn P.skip_on_conflict(mut p: P) fails { ParseError } {
+    if p.ahead_kw(0, "on") && p.ahead_kw(1, "conflict") {
+        p.pos += 2
+        let _ = p.expect_name()?
+    }
+}
+
+priv fn P.parse_column(mut p: P) -> ColumnDef fails { ParseError } {
+    let name = p.expect_name()?
+    // Declared type: one or more bare names (multi-word types like
+    // DOUBLE PRECISION) plus an optional (n) or (n,m) size suffix.
+    let parts: Vec<str> = []
+    while !p.at_end() {
+        let t = p.peek()
+        if t is .Name(s) && !constraint_kw(s) {
+            parts.push(s.clone())
+            p.pos += 1
+            continue
+        }
+        break
+    }
+    if p.peek() is .Punct('(') {
+        // Type arguments: digits, commas, at most two numbers.
+        p.pos += 1
+        let arg = std.bytes.Bytes.new()
+        let _ = arg.push_str("(")
+        let closed = false
+        while !p.at_end() && !closed {
+            let t = p.toks[p.pos].clone()
+            if t is .Integer(i) {
+                let _ = arg.push_str("$i")
+                p.pos += 1
+            } else if t is .Punct(',') {
+                let _ = arg.push_str(",")
+                p.pos += 1
+            } else if t is .Punct(')') {
+                p.pos += 1
+                closed = true
+            } else {
+                fail ParseError.Unexpected { found: tok_desc(t) }
+            }
+        }
+        if !closed {
+            fail ParseError.Eof
+        }
+        let _ = arg.push_str(")")
+        parts.push(arg.to_str() ?? "")
+    }
+    let declared = join_parts(parts.view_of())
+    let primary_key = false
+    let pk_desc = false
+    let not_null = false
+    let unique = false
+    let collate = ""
+    loop {
+        if p.ahead_kw(0, "primary") && p.ahead_kw(1, "key") {
+            p.pos += 2
+            primary_key = true
+            if p.accept_kw("desc") {
+                pk_desc = true
+            } else {
+                p.accept_kw("asc")
+            }
+            continue
+        }
+        if p.ahead_kw(0, "not") && p.ahead_kw(1, "null") {
+            p.pos += 2
+            not_null = true
+            continue
+        }
+        if p.ahead_kw(0, "unique") {
+            p.pos += 1
+            unique = true
+            continue
+        }
+        if p.accept_kw("default") {
+            p.parse_default_value()?
+            continue
+        }
+        if p.ahead_kw(0, "check") {
+            p.pos += 1
+            p.skip_parens()?
+            continue
+        }
+        if p.accept_kw("collate") {
+            collate = p.expect_name()?
+            continue
+        }
+        // CONSTRAINT <name>: a named column constraint — name accepted, dropped.
+        if p.ahead_kw(0, "constraint") {
+            p.pos += 1
+            let _ = p.expect_name()?
+            continue
+        }
+        // AUTOINCREMENT: accepted and ignored in v1 — rowids are max+1, so
+        // a deleted max rowid can be reused (documented deviation; the
+        // sqlite_sequence table is not maintained).
+        if p.accept_kw("autoincrement") {
+            continue
+        }
+        // GENERATED ALWAYS/BY DEFAULT AS (expr) STORED|VIRTUAL, or the AS
+        // shorthand: accepted and ignored in v1 (INSERT supplies every
+        // column value explicitly).
+        if p.ahead_kw(0, "generated") || p.ahead_kw(0, "as") {
+            if p.accept_kw("generated") {
+                if p.accept_kw("by") {
+                    p.expect_kw("default")?
+                } else {
+                    p.accept_kw("always")
+                }
+            }
+            p.expect_kw("as")?
+            p.skip_parens()?
+            if !p.accept_kw("stored") {
+                p.accept_kw("virtual")
+            }
+            continue
+        }
+        // ON CONFLICT <resolve>: ABORT-only in v1 — skipped.
+        if p.ahead_kw(0, "on") && p.ahead_kw(1, "conflict") {
+            p.pos += 2
+            let _ = p.expect_name()?
+            continue
+        }
+        if p.accept_kw("references") {
+            p.expect_name()?
+            if p.accept_punct('(') {
+                while !p.at_end() && !p.accept_punct(')') {
+                    p.expect_name()?
+                    p.accept_punct(',')
+                }
+            }
+            // ON DELETE/UPDATE <action>, MATCH <name>, DEFERRABLE
+            // [INITIALLY <state>]: accepted and ignored (FKs are not
+            // enforced in v1).
+            loop {
+                if p.ahead_kw(0, "on") && (p.ahead_kw(1, "delete") || p.ahead_kw(1, "update")) {
+                    p.pos += 2
+                    let act = p.expect_name()?
+                    let al = std.text.ascii_lower_str(act)
+                    if al == "no" || al == "set" {
+                        // NO ACTION / SET NULL / SET DEFAULT: two words.
+                        let _ = p.expect_name()?
+                    }
+                    continue
+                }
+                if p.accept_kw("match") {
+                    let _ = p.expect_name()?
+                    continue
+                }
+                if p.accept_kw("deferrable") {
+                    if p.accept_kw("initially") {
+                        let _ = p.expect_name()?
+                    }
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        break
+    }
+    ColumnDef {
+        name: name,
+        declared: declared,
+        primary_key: primary_key,
+        pk_desc: pk_desc,
+        not_null: not_null,
+        unique: unique,
+        collate: collate,
+    }
+}
+
+/// DEFAULT clause value: signed numeric literal, string, blob, NULL, or a
+/// parenthesized expression (parsed, not stored, in v1).
+priv fn P.parse_default_value(mut p: P) fails { ParseError } {
+    if p.accept_punct('(') {
+        while !p.at_end() && !p.accept_punct(')') {
+            p.pos += 1
+        }
+        return
+    }
+    p.accept_punct('-')
+    p.accept_punct('+')
+    let t = p.toks[p.pos].clone()
+    if t is .Integer(_) || t is .Float(_) {
+        p.pos += 1
+        return
+    }
+    if t is .Str(_) || t is .Blob(_) {
+        p.pos += 1
+        return
+    }
+    if t is .Name(_) {
+        p.pos += 1
+        return
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+priv fn join_parts(parts: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 {
+            let _ = out.push_str(" ")
+        }
+        let _ = out.push_str(parts[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn P.parse_drop(mut p: P) -> Stmt fails { ParseError } {
+    p.expect_kw("drop")?
+    if p.ahead_kw(0, "index") {
+        p.pos += 1
+        let if_exists = false
+        if p.ahead_kw(0, "if") && p.ahead_kw(1, "exists") {
+            p.pos += 2
+            if_exists = true
+        }
+        let name = p.expect_name()?
+        return .DropIndex { name: name, if_exists: if_exists }
+    }
+    p.expect_kw("table")?
+    let if_exists = false
+    if p.ahead_kw(0, "if") && p.ahead_kw(1, "exists") {
+        p.pos += 2
+        if_exists = true
+    }
+    let name = p.expect_name()?
+    return .DropTable { name: name, if_exists: if_exists }
+}
+
+priv fn P.parse_insert(mut p: P) -> InsertStmt fails { ParseError } {
+    p.expect_kw("insert")?
+    p.accept_kw("into")
+    let table = p.expect_name()?
+    let columns: Vec<str> = []
+    if p.accept_punct('(') {
+        loop {
+            columns.push(p.expect_name()?)
+            if p.accept_punct(',') {
+                continue
+            }
+            break
+        }
+        p.expect_punct(')')?
+    }
+    p.expect_kw("values")?
+    p.expect_punct('(')?
+    let values: Vec<Expr> = []
+    loop {
+        values.push(p.parse_operand()?)
+        if p.accept_punct(',') {
+            continue
+        }
+        break
+    }
+    p.expect_punct(')')?
+    InsertStmt { table: table, columns: columns, values: values }
+}
+
+priv fn P.parse_limit_num(mut p: P) -> i64 fails { ParseError } {
+    let neg = false
+    if p.accept_punct('-') {
+        neg = true
+    } else {
+        p.accept_punct('+')
+    }
+    let t = p.toks[p.pos].clone()
+    if t is .Integer(i) {
+        p.pos += 1
+        return if neg { 0 - i } else { i }
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+priv fn P.parse_select(mut p: P) -> SelectStmt fails { ParseError } {
+    p.expect_kw("select")?
+    if p.accept_kw("distinct") || p.accept_kw("all") {
+        // v1 executes as if not distinct.
+        p.accept_kw("all")
+    }
+    let columns: Vec<SelectCol> = []
+    if p.accept_punct('*') {
+        columns.push(.Star)
+    } else {
+        loop {
+            let cname = p.expect_name()?
+            columns.push(.Name(cname))
+            if p.accept_punct(',') {
+                continue
+            }
+            break
+        }
+    }
+    p.expect_kw("from")?
+    let table = p.expect_name()?
+    let where: Option<Expr> = Option.None
+    if p.accept_kw("where") {
+        where = Option.Some(p.parse_expr()?)
+    }
+    let order: Option<OrderBy> = Option.None
+    if p.accept_kw("order") {
+        p.expect_kw("by")?
+        let col = p.expect_name()?
+        let desc = false
+        if p.accept_kw("desc") {
+            desc = true
+        } else {
+            p.accept_kw("asc")
+        }
+        order = Option.Some(OrderBy { col: col, desc: desc })
+    }
+    let limit: Option<i64> = Option.None
+    let offset: Option<i64> = Option.None
+    if p.accept_kw("limit") {
+        let n = p.parse_limit_num()?
+        if p.accept_kw("offset") {
+            offset = Option.Some(p.parse_limit_num()?)
+            limit = Option.Some(n)
+        } else if p.accept_punct(',') {
+            // "LIMIT a, b" is SQLite's comma form: OFFSET a, LIMIT b.
+            offset = Option.Some(n)
+            limit = Option.Some(p.parse_limit_num()?)
+        } else {
+            limit = Option.Some(n)
+        }
+    }
+    SelectStmt {
+        columns: columns,
+        table: table,
+        where: where,
+        order: order,
+        limit: limit,
+        offset: offset,
+    }
+}
+
+priv fn P.parse_update(mut p: P) -> UpdateStmt fails { ParseError } {
+    p.expect_kw("update")?
+    let table = p.expect_name()?
+    p.expect_kw("set")?
+    let sets: Vec<(str, Expr)> = []
+    loop {
+        let col = p.expect_name()?
+        p.expect_punct('=')?
+        sets.push((col, p.parse_operand()?))
+        if p.accept_punct(',') {
+            continue
+        }
+        break
+    }
+    let where: Option<Expr> = Option.None
+    if p.accept_kw("where") {
+        where = Option.Some(p.parse_expr()?)
+    }
+    UpdateStmt { table: table, sets: sets, where: where }
+}
+
+priv fn P.parse_delete(mut p: P) -> DeleteStmt fails { ParseError } {
+    p.expect_kw("delete")?
+    p.expect_kw("from")?
+    let table = p.expect_name()?
+    let where: Option<Expr> = Option.None
+    if p.accept_kw("where") {
+        where = Option.Some(p.parse_expr()?)
+    }
+    DeleteStmt { table: table, where: where }
+}
+
+priv fn P.parse_stmt(mut p: P) -> Stmt fails { ParseError } {
+    let t = p.peek()
+    if t is .Name(s) {
+        if kw_eq(s, "select") {
+            return .Select(p.parse_select()?)
+        }
+        if kw_eq(s, "insert") {
+            return .Insert(p.parse_insert()?)
+        }
+        if kw_eq(s, "update") {
+            return .Update(p.parse_update()?)
+        }
+        if kw_eq(s, "delete") {
+            return .Delete(p.parse_delete()?)
+        }
+        if kw_eq(s, "create") {
+            return p.parse_create()?
+        }
+        if kw_eq(s, "drop") {
+            return p.parse_drop()?
+        }
+        if kw_eq(s, "begin") {
+            p.pos += 1
+            p.accept_kw("transaction")
+            p.accept_kw("deferred")
+            p.accept_kw("immediate")
+            p.accept_kw("exclusive")
+            return .Begin
+        }
+        if kw_eq(s, "commit") || kw_eq(s, "end") {
+            p.pos += 1
+            return .Commit
+        }
+        if kw_eq(s, "rollback") {
+            p.pos += 1
+            p.accept_kw("transaction")
+            return .Rollback
+        }
+    }
+    fail ParseError.Unexpected { found: tok_desc(t) }
+}
+
+/// Parse a whole script (statements separated by ';'). Empty statements
+/// (stray semicolons) are skipped.
+pub fn parse_sql(sql: [u8]) -> Vec<Stmt> fails { ParseError } {
+    let toks = sqlb.lexer.tokenize(sql) catch {
+        e => fail ParseError.Unexpected { found: lex_desc(e) }
+    }
+    let out: Vec<Stmt> = []
+    let q = P { toks: toks, pos: 0 }
+    loop {
+        while q.accept_punct(';') {
+        }
+        if q.at_end() {
+            break
+        }
+        let s = q.parse_stmt()?
+        out.push(s)
+        let t = q.peek()
+        if t is .End {
+            break
+        }
+        if !q.accept_punct(';') {
+            fail ParseError.Unexpected { found: tok_desc(t) }
+        }
+    }
+    out
+}
+
+/// Parse exactly one statement (trailing ';' allowed). This is the entry
+/// point for the sqlite_master `sql` column and the one-shot CLI.
+pub fn parse_one(sql: [u8]) -> Stmt fails { ParseError } {
+    let stmts = parse_sql(sql)?
+    if stmts.len() == 0 {
+        fail ParseError.Eof
+    }
+    if stmts.len() > 1 {
+        fail ParseError.Unsupported { what: "multiple statements" }
+    }
+    stmts[0].clone()
+}

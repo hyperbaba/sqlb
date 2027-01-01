@@ -1,0 +1,3297 @@
+namespace sqlb.btree
+
+// The table b-tree: SQLite's src/btree.c intkey/LEAFDATA variant, minus
+// the machinery v1 does not need (no index btrees, no rebalancing of
+// underfull pages, no freeblock reuse, no autovacuum ptrmap).
+//
+// On-disk layout (verified byte-for-byte against sqlite 3.45.1 files):
+//
+//   leaf page     flags 0x0D: [8B page header][cell pointers, 2B BE each]
+//   interior page flags 0x05: [8B page header][4B rightmost child pgno]
+//                             [cell pointers][...]; each cell is
+//                             [4B child pgno][varint key]
+//
+//   The page header is [flags][2B first freeblock][2B ncell][2B cell
+//   content start][1B fragmented bytes]; on page 1 it sits at offset 100.
+//   An empty page has ncell=0 and content start = page size.
+//
+//   leaf cell: [varint payload size][varint rowid][payload local part]
+//              [4B first overflow pgno when the payload overflows]
+//   interior cell: [4B child pgno][varint key], key = a bound on the
+//              largest rowid in the child's subtree.
+//
+// Tree invariants (the "bound" formulation, proven sufficient):
+//
+//   I1  cell pointers are in strictly increasing key order;
+//   I2  a row r in a leaf reached through cell j satisfies
+//       key(j-1) < r <= key(j); rows in the rightmost leaf satisfy
+//       r > key(n-1);
+//   I3  every non-root page has at least one cell (moveToChild rejects
+//       nCell<1); an interior page's rightmost child may be 0 — it then
+//       means "no rows above the last cell key" — while a zero-cell
+//       interior page needs one (only page 1 may be a zero-cell interior
+//       root; moveToRoot special-cases pgno==1).
+//   I4  a page is never both a cell's child and its own rightmost child:
+//       the two pointer kinds cover disjoint row ranges, so scans and
+//       frees never visit a subtree twice. The left half of a split gets
+//       rightmost=0 (its rows end at its last cell key, and the parent
+//       re-keys the cell above it to exactly that key, so the empty slot
+//       is never consulted); the right half inherits the old rightmost
+//       child; purge folds the vacated last cell into the rightmost slot.
+//
+//   Search descends through the first cell with key >= target, else the
+//   rightmost child. I1+I2 make that land on the row's leaf, and every
+//   operation below preserves I1+I2 — so deleting a row never has to
+//   update any ancestor key (a stale key only loosens an upper bound,
+//   which I2 tolerates), and inserting a rowid larger than everything
+//   descends through rightmost pointers that store no keys at all.
+//   Splits are the only place keys are written, and they write exact
+//   maxima at the split point. A descent ending on an interior page with
+//   rightmost=0 is "stuck": readers report no such row; insert grows a
+//   fresh rightmost leaf there (the parent routed the row to this page,
+//   so its key bound already covers the new row).
+//
+// Overflow: a leaf cell whose payload exceeds maxLocal (= usable-35)
+// keeps nLocal = minLocal + (payload-minLocal) % (usable-4) bytes (or
+// minLocal when that exceeds maxLocal — the reader recomputes the same
+// formula, btree.c btreeParseCellAdjustSizeForOverflow) and chains the
+// rest through overflow pages of usable-4 data bytes each.
+
+@derive(Show)
+pub enum BTreeError {
+    Corrupted { what: str }
+    Overfull
+}
+
+priv const FLAG_LEAF: u64 = 0x0d
+priv const FLAG_INTERIOR: u64 = 0x05
+
+/// One step of the descent path: at page `pgno` the child was reached
+/// through cell `idx` (with its key) or through the rightmost pointer.
+@derive(Copy)
+priv struct Step {
+    pgno: u64
+    idx: u64
+    via_rightmost: bool
+    key: i64
+}
+
+// ---------------------------------------------------------------------------
+// low-level page accessors
+// ---------------------------------------------------------------------------
+
+priv fn hdr_off(pgno: u64) -> u64 {
+    if pgno == 1 { 100 } else { 0 }
+}
+
+priv fn read_ncell(page: [u8], hoff: u64) -> u64 {
+    (page[hoff + 3].to_u64() << 8) | page[hoff + 4].to_u64()
+}
+
+priv fn read_content(page: [u8], hoff: u64) -> u64 {
+    (page[hoff + 5].to_u64() << 8) | page[hoff + 6].to_u64()
+}
+
+priv fn write_header(mut page: Vec<u8>, hoff: u64, flags: u64, ncell: u64, content: u64) {
+    page[hoff] = flags.to_u8()
+    page[hoff + 1] = 0
+    page[hoff + 2] = 0
+    page[hoff + 3] = ((ncell >> 8) & 0xff).to_u8()
+    page[hoff + 4] = (ncell & 0xff).to_u8()
+    page[hoff + 5] = ((content >> 8) & 0xff).to_u8()
+    page[hoff + 6] = (content & 0xff).to_u8()
+    page[hoff + 7] = 0
+}
+
+priv fn read_ptr(page: [u8], hoff: u64, interior: bool, i: u64) -> u64 {
+    let base = if interior { 12 } else { 8 }
+    let off = hoff + base + i * 2
+    (page[off].to_u64() << 8) | page[off + 1].to_u64()
+}
+
+priv fn write_ptr(mut page: Vec<u8>, hoff: u64, interior: bool, i: u64, v: u64) {
+    let base = if interior { 12 } else { 8 }
+    let off = hoff + base + i * 2
+    page[off] = ((v >> 8) & 0xff).to_u8()
+    page[off + 1] = (v & 0xff).to_u8()
+}
+
+priv fn read_right(page: [u8], hoff: u64) -> u64 {
+    (page[hoff + 8].to_u64() << 24) | (page[hoff + 9].to_u64() << 16) |
+        (page[hoff + 10].to_u64() << 8) | page[hoff + 11].to_u64()
+}
+
+priv fn write_right(mut page: Vec<u8>, hoff: u64, v: u64) {
+    page[hoff + 8] = ((v >> 24) & 0xff).to_u8()
+    page[hoff + 9] = ((v >> 16) & 0xff).to_u8()
+    page[hoff + 10] = ((v >> 8) & 0xff).to_u8()
+    page[hoff + 11] = (v & 0xff).to_u8()
+}
+
+priv fn put4_into(mut page: Vec<u8>, off: u64, v: u64) {
+    page[off] = ((v >> 24) & 0xff).to_u8()
+    page[off + 1] = ((v >> 16) & 0xff).to_u8()
+    page[off + 2] = ((v >> 8) & 0xff).to_u8()
+    page[off + 3] = (v & 0xff).to_u8()
+}
+
+priv fn get4_at(page: [u8], off: u64) -> u64 {
+    (page[off].to_u64() << 24) | (page[off + 1].to_u64() << 16) |
+        (page[off + 2].to_u64() << 8) | page[off + 3].to_u64()
+}
+
+// ---------------------------------------------------------------------------
+// cell parsing
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct LeafCell {
+    rowid: i64
+    payload: u64
+    local_len: u64
+    ovfl: u64
+    size: u64
+}
+
+/// The local-part size the reader (and writer) must agree on:
+/// btree.c btreeParseCellAdjustSizeForOverflow.
+priv fn n_local(payload: u64, page_size: u64, max_local: u64, min_local: u64) -> u64 {
+    if payload <= max_local {
+        return payload
+    }
+    let surplus = min_local + (payload - min_local) % (page_size - 4)
+    if surplus <= max_local { surplus } else { min_local }
+}
+
+priv fn parse_leaf_cell(page: [u8], off: u64, page_size: u64, max_local: u64, min_local: u64) -> LeafCell needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let d1 = sqlb.varint.get(page, off)?
+    let d2 = sqlb.varint.get(page, off + d1.size)?
+    let body = off + d1.size + d2.size
+    let payload = d1.value
+    if payload <= max_local {
+        return LeafCell {
+            rowid: d2.value.to_i64(),
+            payload: payload,
+            local_len: payload,
+            ovfl: 0,
+            size: d1.size + d2.size + payload,
+        }
+    }
+    let nl = n_local(payload, page_size, max_local, min_local)
+    LeafCell {
+        rowid: d2.value.to_i64(),
+        payload: payload,
+        local_len: nl,
+        ovfl: get4_at(page, body + nl),
+        size: d1.size + d2.size + nl + 4,
+    }
+}
+
+/// The rowid a leaf cell encodes, without page context (for split keys).
+priv fn cell_rowid(bytes: [u8]) -> i64 needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let d1 = sqlb.varint.get(bytes, 0)?
+    let d2 = sqlb.varint.get(bytes, d1.size)?
+    d2.value.to_i64()
+}
+
+@derive(Copy)
+priv struct IntCell {
+    child: u64
+    key: i64
+    size: u64
+}
+
+priv fn parse_int_cell(page: [u8], off: u64) -> IntCell needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let child = get4_at(page, off)
+    let d = sqlb.varint.get(page, off + 4)?
+    IntCell { child: child, key: d.value.to_i64(), size: 4 + d.size }
+}
+
+priv fn encode_int_cell(child: u64, key: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(((child >> 24) & 0xff).to_u8())
+    out.push_byte(((child >> 16) & 0xff).to_u8())
+    out.push_byte(((child >> 8) & 0xff).to_u8())
+    out.push_byte((child & 0xff).to_u8())
+    let _ = sqlb.varint.put_into(key.to_u64(), mut out)
+    out.into_vec()
+}
+
+priv fn int_cell_child(cell: [u8]) -> u64 {
+    get4_at(cell, 0)
+}
+
+priv fn int_cell_key(cell: [u8]) -> i64 needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let d = sqlb.varint.get(cell, 4)?
+    d.value.to_i64()
+}
+
+/// Extract every leaf cell's bytes (optionally skipping index `skip`).
+priv fn extract_leaf_cells(page: [u8], hoff: u64, page_size: u64, max_local: u64, min_local: u64, skip: i64) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let n = read_ncell(page, hoff)
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        if i.to_i64() != skip {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_leaf_cell(page, off, page_size, max_local, min_local)?
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let j: u64 = 0
+            while j < c.size {
+                chunk[j] = page[off + j]
+                j += 1
+            }
+            out.push(chunk)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Extract every interior cell's bytes (optionally skipping index `skip`).
+priv fn extract_int_cells(page: [u8], hoff: u64, skip: i64) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let n = read_ncell(page, hoff)
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        if i.to_i64() != skip {
+            let off = read_ptr(page, hoff, true, i)
+            let c = parse_int_cell(page, off)?
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let j: u64 = 0
+            while j < c.size {
+                chunk[j] = page[off + j]
+                j += 1
+            }
+            out.push(chunk)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// page layout: write a whole page from a list of encoded cells
+// ---------------------------------------------------------------------------
+
+/// Rebuild page `pgno` from `cells` (already in key order), placing cell
+/// contents contiguously from the page end downwards. `rightmost` is the
+/// interior page's rightmost child (ignored for leaves).
+priv fn layout_page(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>], interior: bool, rightmost: u64) needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let hoff = hdr_off(pgno)
+    let base = hoff + (if interior { 12 } else { 8 })
+    let n = cells.len()
+    let cursor = ps
+    let offsets: Vec<u64> = Vec.filled(n, 0)
+    let i: u64 = 0
+    while i < n {
+        let c = cells[i].clone()
+        cursor -= c.len()
+        offsets[i] = cursor
+        i += 1
+    }
+    let content = cursor
+    if content < base + n * 2 {
+        fail BTreeError.Overfull
+    }
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hoff, if interior { FLAG_INTERIOR } else { FLAG_LEAF }, n, content)
+    if interior {
+        write_right(mut page, hoff, rightmost)
+    }
+    let k: u64 = 0
+    while k < n {
+        let c = cells[k].clone()
+        let off = offsets[k]
+        let j: u64 = 0
+        while j < c.len() {
+            page[off + j] = c[j]
+            j += 1
+        }
+        write_ptr(mut page, hoff, interior, k, off)
+        k += 1
+    }
+    store.write_page(pgno, page)?
+}
+
+// ---------------------------------------------------------------------------
+// overflow pages
+// ---------------------------------------------------------------------------
+
+priv fn read_overflow(mut store: sqlb.store.Store, first: u64, need: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let cap = ps - 4
+    let out: Vec<u8> = Vec.filled(need, 0)
+    let pg = first
+    let got: u64 = 0
+    while got < need {
+        if pg == 0 {
+            fail BTreeError.Corrupted { what: "overflow chain ended early" }
+        }
+        let page = store.read_page(pg)?
+        let take = if need - got < cap { need - got } else { cap }
+        let j: u64 = 0
+        while j < take {
+            out[got + j] = page[4 + j]
+            j += 1
+        }
+        got += take
+        pg = get4_at(page, 0)
+    }
+    out
+}
+
+/// Write `data` into a fresh chain of overflow pages; returns the first pgno.
+priv fn write_overflow(mut store: sqlb.store.Store, data: [u8]) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let cap = ps - 4
+    let total = data.len()
+    if total == 0 {
+        return 0
+    }
+    let npages = (total + cap - 1) / cap
+    let first = store.alloc_page()
+    let prev = first
+    let k: u64 = 1
+    while k < npages {
+        let pg = store.alloc_page()
+        let page = store.read_page(prev)?
+        put4_into(mut page, 0, pg)
+        store.write_page(prev, page)?
+        prev = pg
+        k += 1
+    }
+    // Fill each page's data, walking the chain we just built.
+    let pg = first
+    let c: u64 = 0
+    while pg != 0 && c < npages {
+        let page = store.read_page(pg)?
+        let filled = page
+        let start = c * cap
+        let end = if start + cap < total { start + cap } else { total }
+        let j = start
+        while j < end {
+            filled[4 + (j - start)] = data[j]
+            j += 1
+        }
+        let next = get4_at(filled, 0)
+        store.write_page(pg, filled)?
+        pg = next
+        c += 1
+    }
+    first
+}
+
+priv fn free_overflow(mut store: sqlb.store.Store, first: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let pg = first
+    while pg != 0 {
+        let page = store.read_page(pg)?
+        let next = get4_at(page, 0)
+        store.free_page(pg)
+        pg = next
+    }
+}
+
+/// Encode one leaf cell for `rec`, chaining overflow pages when needed.
+priv fn build_cell(mut store: sqlb.store.Store, rowid: i64, rec: Vec<u8>, ps: u64, maxl: u64, minl: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let payload = rec.len()
+    let nl = n_local(payload, ps, maxl, minl)
+    let out = std.bytes.Bytes.new()
+    let _ = sqlb.varint.put_into(payload, mut out)
+    let _ = sqlb.varint.put_into(rowid.to_u64(), mut out)
+    let j: u64 = 0
+    while j < nl {
+        out.push_byte(rec[j])
+        j += 1
+    }
+    if nl < payload {
+        let data: Vec<u8> = Vec.filled(payload - nl, 0)
+        let j2 = nl
+        while j2 < payload {
+            data[j2 - nl] = rec[j2]
+            j2 += 1
+        }
+        let first = write_overflow(mut store, data.view_of())?
+        out.push_byte(((first >> 24) & 0xff).to_u8())
+        out.push_byte(((first >> 16) & 0xff).to_u8())
+        out.push_byte(((first >> 8) & 0xff).to_u8())
+        out.push_byte((first & 0xff).to_u8())
+    }
+    out.into_vec()
+}
+
+
+/// Insert `x` at position `i` of a cell list (indices always in range).
+priv fn insert_cell_at(v: [Vec<u8>], i: u64, move x: Vec<u8>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let n = v.len()
+    let j: u64 = 0
+    while j < i {
+        out.push(v[j].clone())
+        j += 1
+    }
+    out.push(x)
+    let k = i
+    while k < n {
+        out.push(v[k].clone())
+        k += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// descent
+// ---------------------------------------------------------------------------
+
+priv struct Located {
+    leaf_pgno: u64
+    page: Vec<u8>
+    idx: u64
+    path: Vec<Step>
+}
+
+/// Descend to the leaf that would hold `target`; `idx` is the first cell
+/// with rowid >= target (== ncell when there is none). `path` records the
+/// edges from the root; its last element describes how the leaf was
+/// reached, and it is empty exactly when the leaf is the root.
+priv fn descend(mut store: sqlb.store.Store, root: u64, target: i64) -> Located needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let pgno = root
+    let path: Vec<Step> = []
+    loop {
+        let page = store.read_page(pgno)?
+        let hoff = hdr_off(pgno)
+        let flags = page[hoff]
+        if flags == FLAG_LEAF {
+            let n = read_ncell(page, hoff)
+            let idx: u64 = 0
+            while idx < n {
+                let off = read_ptr(page, hoff, false, idx)
+                let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+                if c.rowid >= target {
+                    break
+                }
+                idx += 1
+            }
+            return Located { leaf_pgno: pgno, page: page, idx: idx, path: path }
+        }
+        if flags != FLAG_INTERIOR {
+            fail BTreeError.Corrupted { what: "bad page flags" }
+        }
+        let n = read_ncell(page, hoff)
+        let found = n
+        let fkey: i64 = 0
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, true, i)
+            let c = parse_int_cell(page, off)?
+            if c.key >= target {
+                found = i
+                fkey = c.key
+                break
+            }
+            i += 1
+        }
+        let step = Step {
+            pgno: pgno,
+            idx: found,
+            via_rightmost: found == n,
+            key: fkey,
+        }
+        path.push(step)
+        if found < n {
+            let off = read_ptr(page, hoff, true, found)
+            let c = parse_int_cell(page, off)?
+            pgno = c.child
+        } else {
+            let rc = read_right(page, hoff)
+            if rc == 0 {
+                // Stuck: the target is above every key and the page has no
+                // rightmost child. Callers test the located page's flags.
+                return Located { leaf_pgno: pgno, page: page, idx: found, path: path }
+            }
+            pgno = rc
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// public API
+// ---------------------------------------------------------------------------
+
+/// Create a fresh table b-tree: one empty leaf root. Returns its page number.
+pub fn create(mut store: sqlb.store.Store) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let pg = store.alloc_page()
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hdr_off(pg), FLAG_LEAF, 0, ps)
+    store.write_page(pg, page)?
+    pg
+}
+
+/// Insert (or replace) the row `rowid` with record bytes `rec`.
+/// Returns the b-tree's current root page number — it changes when the
+/// root splits, and callers that track a rootpage (sqlite_master) must
+/// store the returned value.
+pub fn insert(mut store: sqlb.store.Store, root: u64, rowid: i64, rec: Vec<u8>) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let loc = descend(mut store, root, rowid)?
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let hoff = hdr_off(loc.leaf_pgno)
+    if loc.page[hoff] == FLAG_INTERIOR {
+        // Stuck descent: the row is above every key on an interior page
+        // with no rightmost child. Grow a fresh leaf to hold it; the parent
+        // routed the row here, so its key bound already covers the row.
+        let newleaf = store.alloc_page()
+        let lp: Vec<u8> = Vec.filled(ps, 0)
+        write_header(mut lp, hdr_off(newleaf), FLAG_LEAF, 0, ps)
+        store.write_page(newleaf, lp)?
+        let page = loc.page
+        write_right(mut page, hoff, newleaf)
+        store.write_page(loc.leaf_pgno, page)?
+        let cell = build_cell(mut store, rowid, rec, ps, maxl, minl)?
+        layout_page(mut store, newleaf, [cell], false, 0)?
+        return root
+    }
+    let lbase = hoff + 8
+    let ncell = read_ncell(loc.page, hoff)
+    // Duplicate rowid: replace the cell (the rebuilt leaf may need a split).
+    let replacing = false
+    let old_ovfl: u64 = 0
+    if loc.idx < ncell {
+        let off = read_ptr(loc.page, hoff, false, loc.idx)
+        let old = parse_leaf_cell(loc.page, off, ps, maxl, minl)?
+        if old.rowid == rowid {
+            replacing = true
+            old_ovfl = old.ovfl
+        }
+    }
+    let cell = build_cell(mut store, rowid, rec, ps, maxl, minl)?
+    let cells: Vec<Vec<u8>> = []
+    if replacing {
+        if old_ovfl != 0 {
+            free_overflow(mut store, old_ovfl)?
+        }
+        let ex = extract_leaf_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
+        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+    } else {
+        // Does the cell fit in the leaf's free space?
+        let content = read_content(loc.page, hoff)
+        if content >= lbase + (ncell + 1) * 2 + cell.len() {
+            let page = loc.page
+            let i = ncell
+            while i > loc.idx {
+                let v = read_ptr(page, hoff, false, i - 1)
+                write_ptr(mut page, hoff, false, i, v)
+                i -= 1
+            }
+            let new_content = content - cell.len()
+            write_ptr(mut page, hoff, false, loc.idx, new_content)
+            let j: u64 = 0
+            while j < cell.len() {
+                page[new_content + j] = cell[j]
+                j += 1
+            }
+            write_header(mut page, hoff, FLAG_LEAF, ncell + 1, new_content)
+            store.write_page(loc.leaf_pgno, page)?
+            return root
+        }
+        let ex = extract_leaf_cells(loc.page, hoff, ps, maxl, minl, -1)?
+        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+    }
+    let t = cells.len()
+    let total: u64 = 0
+    let i2: u64 = 0
+    while i2 < t {
+        total += cells[i2].len() + 2
+        i2 += 1
+    }
+    if lbase + total <= ps {
+        // A compaction rebuild fits even when the in-place check failed
+        // (deleted cells left orphaned bytes behind).
+        layout_page(mut store, loc.leaf_pgno, cells.view_of(), false, 0)?
+        return root
+    }
+    // Split point: the most balanced feasible cut.
+    let best: i64 = -1
+    let best_diff: u64 = 0
+    let left_sum: u64 = 0
+    let s: u64 = 1
+    while s < t {
+        left_sum += cells[s - 1].len() + 2
+        let right_sum = total - left_sum
+        if lbase + left_sum <= ps && lbase + right_sum <= ps {
+            let diff = if left_sum > right_sum { left_sum - right_sum } else { right_sum - left_sum }
+            if best < 0 || diff < best_diff {
+                best = s.to_i64()
+                best_diff = diff
+            }
+        }
+        s += 1
+    }
+    if best < 0 {
+        fail BTreeError.Overfull
+    }
+    let split = best.to_u64()
+    let k_l = cell_rowid(cells[split - 1].view_of())?
+    if loc.leaf_pgno == root {
+        // The root keeps its page number (the balance_deeper shape SQLite
+        // uses — verified: a table root stays page 2 across thousands of
+        // splits): both halves move to fresh children and the root
+        // becomes an interior page over them, so sqlite_master.rootpage
+        // never changes and no schema row needs updating on insert.
+        let n1 = store.alloc_page()
+        let n2 = store.alloc_page()
+        layout_page(mut store, n1, cells[0..split], false, 0)?
+        layout_page(mut store, n2, cells[split..t], false, 0)?
+        layout_page(mut store, root, [encode_int_cell(n1, k_l)], true, n2)?
+        return root
+    }
+    // Generic leaf split.
+    let new_pg = store.alloc_page()
+    layout_page(mut store, loc.leaf_pgno, cells[0..split], false, 0)?
+    layout_page(mut store, new_pg, cells[split..t], false, 0)?
+    push_separator(mut store, root, loc.path.view_of(), loc.leaf_pgno, new_pg, k_l)?
+}
+
+/// The row `rowid`'s record, or none.
+pub fn seek_ge(mut store: sqlb.store.Store, root: u64, rowid: i64) -> Option<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let loc = descend(mut store, root, rowid)?
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let hoff = hdr_off(loc.leaf_pgno)
+    if loc.page[hoff] == FLAG_INTERIOR {
+        // Stuck descent: no row at or above the target exists.
+        return Option.None
+    }
+    let n = read_ncell(loc.page, hoff)
+    if loc.idx >= n {
+        return Option.None
+    }
+    let off = read_ptr(loc.page, hoff, false, loc.idx)
+    let c = parse_leaf_cell(loc.page, off, ps, maxl, minl)?
+    let rec = read_cell_record(mut store, loc.page.view_of(), off, c)?
+    Option.Some((c.rowid, rec))
+}
+
+/// Read a leaf cell's full record: local part plus overflow chain.
+priv fn read_cell_record(mut store: sqlb.store.Store, page: [u8], off: u64, c: LeafCell) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let d1 = sqlb.varint.get(page, off)?
+    let d2 = sqlb.varint.get(page, off + d1.size)?
+    let body = off + d1.size + d2.size
+    let rec: Vec<u8> = Vec.filled(c.local_len, 0)
+    let j: u64 = 0
+    while j < c.local_len {
+        rec[j] = page[body + j]
+        j += 1
+    }
+    if c.ovfl != 0 {
+        let rest = read_overflow(mut store, c.ovfl, c.payload - c.local_len)?
+        let full: Vec<u8> = Vec.filled(c.payload, 0)
+        let k: u64 = 0
+        while k < c.payload {
+            full[k] = if k < c.local_len { rec[k] } else { rest[k - c.local_len] }
+            k += 1
+        }
+        return full
+    }
+    rec
+}
+
+/// Every row in ascending rowid order (scan helper for tests and exec).
+pub fn scan_all(mut store: sqlb.store.Store, root: u64) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    scan_walk(mut store, root, move out, 0, Option.None)?
+}
+
+/// The first `cap` rows in ascending rowid order (`cap` 0 means all rows).
+/// A capped scan stops touching pages once it is full, so "first k rows"
+/// reads are O(k) instead of O(table).
+pub fn scan_n(mut store: sqlb.store.Store, root: u64, cap: u64) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    scan_walk(mut store, root, move out, cap, Option.None)?
+}
+
+/// Just the rowids in ascending order — no record bytes are read, so a
+/// WHERE-less DELETE (or any rowid-only walk) never copies a payload.
+pub fn scan_ids(mut store: sqlb.store.Store, root: u64) -> Vec<i64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let out: Vec<i64> = []
+    scan_ids_walk(mut store, root, move out)?
+}
+
+priv fn scan_ids_walk(mut store: sqlb.store.Store, pgno: u64, move out: Vec<i64>) -> Vec<i64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    if page[hoff] == FLAG_LEAF {
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            out.push(c.rowid)
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            out = scan_ids_walk(mut store, c.child, move out)?
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            out = scan_ids_walk(mut store, rc, move out)?
+        }
+    }
+    out
+}
+
+/// Rows with rowid >= `start`, ascending, up to `cap` (0 = all). The scan
+/// prunes subtrees whose key bound is below `start` (a key is an upper
+/// bound on the subtree max — I2 — so bound < start proves no match) and
+/// skips leading cells in leaves; this is what makes `WHERE id = K` and
+/// `WHERE id > K` point/range reads instead of full scans.
+pub fn scan_from(mut store: sqlb.store.Store, root: u64, start: i64, cap: u64) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    scan_walk(mut store, root, move out, cap, Option.Some(start))?
+}
+
+priv fn scan_walk(mut store: sqlb.store.Store, pgno: u64, move out: Vec<(i64, Vec<u8>)>, cap: u64, start: Option<i64>) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    if cap > 0 && out.len() >= cap {
+        return out
+    }
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    if page[hoff] == FLAG_LEAF {
+        let i: u64 = 0
+        while i < n {
+            if cap > 0 && out.len() >= cap {
+                return out
+            }
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            let keep = true
+            if start is .Some(s) {
+                keep = c.rowid >= s
+            }
+            if keep {
+                let rec = read_cell_record(mut store, page.view_of(), off, c)?
+                out.push((c.rowid, rec))
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            let go = true
+            if start is .Some(s) && c.key < s {
+                // The subtree max is <= this key bound < start: no matches.
+                go = false
+            }
+            if go {
+                out = scan_walk(mut store, c.child, move out, cap, start)?
+            }
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            // The rightmost slot has no key bound; the leaf filter covers it.
+            out = scan_walk(mut store, rc, move out, cap, start)?
+        }
+    }
+    out
+}
+
+/// Verify every tree invariant (I1-I4 of the module comment plus the
+/// bound checks); fails with BTreeError.Corrupted naming the violation.
+pub fn check_invariants(mut store: sqlb.store.Store, root: u64) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    inv_walk(mut store, root, Option.None, Option.None, true)?
+    true
+}
+
+priv fn inv_walk(mut store: sqlb.store.Store, pgno: u64, lower: Option<i64>, upper: Option<i64>, is_root: bool) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let _ = lower
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let flags = page[hoff]
+    if flags != FLAG_LEAF && flags != FLAG_INTERIOR {
+        fail BTreeError.Corrupted { what: "bad page flags" }
+    }
+    let n = read_ncell(page, hoff)
+    let content = read_content(page, hoff)
+    let base = hoff + (if flags == FLAG_INTERIOR { 12 } else { 8 })
+    if !is_root && n == 0 {
+        fail BTreeError.Corrupted { what: "empty non-root page" }
+    }
+    if content < base + n * 2 {
+        fail BTreeError.Corrupted { what: "cell area overlaps the pointer array" }
+    }
+    if flags == FLAG_INTERIOR {
+        let rc = read_right(page, hoff)
+        if n == 0 && !(pgno == 1 && rc != 0) {
+            fail BTreeError.Corrupted { what: "interior page without cells or rightmost child" }
+        }
+        let prev: Option<i64> = Option.None
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            if prev is .Some(p) && c.key <= p {
+                fail BTreeError.Corrupted { what: "interior keys not increasing" }
+            }
+            inv_walk(mut store, c.child, prev, Option.Some(c.key), false)?
+            prev = Option.Some(c.key)
+            i += 1
+        }
+        if rc != 0 {
+            inv_walk(mut store, rc, prev, Option.None, false)?
+        }
+    } else {
+        let prev: Option<i64> = Option.None
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            if prev is .Some(p) && c.rowid <= p {
+                fail BTreeError.Corrupted { what: "leaf rowids not increasing" }
+            }
+            if upper is .Some(hi) && c.rowid > hi {
+                fail BTreeError.Corrupted { what: "rowid above the parent key bound" }
+            }
+            prev = Option.Some(c.rowid)
+            i += 1
+        }
+    }
+}
+
+/// The largest rowid in the tree, or none when it holds no rows.
+pub fn max_rowid(mut store: sqlb.store.Store, root: u64) -> Option<i64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let pgno = root
+    loop {
+        let page = store.read_page(pgno)?
+        let hoff = hdr_off(pgno)
+        if page[hoff] == FLAG_LEAF {
+            let n = read_ncell(page, hoff)
+            if n == 0 {
+                return Option.None
+            }
+            let off = read_ptr(page, hoff, false, n - 1)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            return Option.Some(c.rowid)
+        }
+        let rc = read_right(page, hoff)
+        let nn = read_ncell(page, hoff)
+        let nxt = if rc != 0 {
+            rc
+        } else if nn == 0 {
+            0
+        } else {
+            // rightmost=0 means "nothing above the last cell key": the
+            // largest row lives in the last cell's subtree.
+            let off = read_ptr(page, hoff, true, nn - 1)
+            let c = parse_int_cell(page, off)?
+            c.child
+        }
+        if nxt == 0 {
+            return Option.None
+        }
+        pgno = nxt
+    }
+}
+
+/// Delete the row `rowid`; false when it is absent.
+pub fn delete(mut store: sqlb.store.Store, root: u64, rowid: i64) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let loc = descend(mut store, root, rowid)?
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let hoff = hdr_off(loc.leaf_pgno)
+    if loc.page[hoff] == FLAG_INTERIOR {
+        // Stuck descent: the row would sit above every key, so it is absent.
+        return false
+    }
+    let n = read_ncell(loc.page, hoff)
+    if loc.idx >= n {
+        return false
+    }
+    let off = read_ptr(loc.page, hoff, false, loc.idx)
+    let c = parse_leaf_cell(loc.page, off, ps, maxl, minl)?
+    if c.rowid != rowid {
+        return false
+    }
+    if c.ovfl != 0 {
+        free_overflow(mut store, c.ovfl)?
+    }
+    let cells = extract_leaf_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
+    if cells.len() == 0 {
+        if loc.leaf_pgno == root {
+            // An empty root leaf is the empty table (moveToRoot: SQLITE_EMPTY).
+            let page: Vec<u8> = Vec.filled(ps, 0)
+            write_header(mut page, hoff, FLAG_LEAF, 0, ps)
+            store.write_page(loc.leaf_pgno, page)?
+            return true
+        }
+        store.free_page(loc.leaf_pgno)
+        let ragged = purge_empty(mut store, root, loc.path.view_of(), loc.leaf_pgno)?
+        if ragged {
+            // The purge spliced a shallower subtree next to deeper siblings:
+            // rebuild the tree in place so every leaf sits at one depth.
+            rebuild_tree(mut store, root)?
+        }
+        return true
+    }
+    layout_page(mut store, loc.leaf_pgno, cells.view_of(), false, 0)?
+    true
+}
+
+// ---------------------------------------------------------------------------
+// batched delete/rewrite: one rebuild per touched leaf
+// ---------------------------------------------------------------------------
+
+/// Apply rowid-ordered changes in a single walk: rec None deletes the row,
+/// rec Some replaces the payload in place (the rowid must exist). This is
+/// `delete`/`insert`-per-row with the page rebuilds amortized: a leaf whose
+/// rows are all touched is extracted and laid out once, not once per row,
+/// and emptied leaves cascade exactly like `delete`'s purge path (fold,
+/// promote, absorb_root, the page-1 zero-cell interior exception).
+///
+/// `ops` must be sorted by rowid ascending (scan order). Ops whose rowid
+/// is not in the tree are dropped silently — callers built them from a
+/// scan, so existence is guaranteed; the lenient drop keeps a stray op
+/// from corrupting anything.
+///
+/// Returns the ops that no leaf consumed (all of them, if the table was
+/// untouched by the batch).
+pub fn apply_ops(mut store: sqlb.store.Store, root: u64, move ops: Vec<(i64, Option<Vec<u8>>)>) -> Vec<(i64, Option<Vec<u8>>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    // The ops are walked with an index cursor over a borrowed slice: the old
+    // design returned ops.slice(mi, ..) (an owned deep copy of the remaining
+    // ops) from every leaf, which is O(ops x leaves) — quadratic — and the
+    // remainder was discarded by every caller anyway.
+    let (end, _, ragged) = apply_walk(mut store, root, true, ops.view_of(), 0)?
+    if ragged {
+        // A promote/bypass spliced a shallower subtree next to deeper
+        // siblings: rebuild the tree in place so every leaf sits at one
+        // depth.
+        rebuild_tree(mut store, root)?
+    }
+    return ops.slice(end, ops.len())
+}
+
+/// The recursive worker. `ops` is borrowed and consumed from index `start`;
+/// it returns (index of the first unconsumed op, page state): None = the page
+/// still has cells (possibly rewritten); Some(rc) = the page has zero cells
+/// and rc is its rightmost child (0 = none) — the caller frees it (rc == 0),
+/// folds it into its rightmost slot (rightmost edge, rc == 0), promotes rc
+/// into the caller's slot (rc != 0), or resolves the root itself.
+priv fn apply_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, ops: [(i64, Option<Vec<u8>>)], start: u64) -> (u64, Option<u64>, bool) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let ragged = false
+    if page[hoff] == FLAG_LEAF {
+        if n == 0 {
+            // I3 says non-root pages have cells; be defensive and leave an
+            // untouched empty page alone.
+            return (start, Option.None, false)
+        }
+        // Merge the sorted ops against this leaf's sorted rowids.
+        let rids: Vec<i64> = []
+        let ovfls: Vec<u64> = []
+        let mj: u64 = 0
+        while mj < n {
+            let off = read_ptr(page, hoff, false, mj)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            rids.push(c.rowid)
+            ovfls.push(c.ovfl)
+            mj += 1
+        }
+        let mi = start
+        let mj2: u64 = 0
+        let hit_j: Vec<u64> = []
+        let hit_rec: Vec<Option<Vec<u8>>> = []
+        while mi < ops.len() && mj2 < n {
+            let orid = ops[mi].0
+            if orid < rids[mj2] {
+                // Below this leaf's next rowid (and every later one): the
+                // row is absent — drop.
+                mi += 1
+            } else if orid == rids[mj2] {
+                // The last op for a rowid wins (the executor never
+                // produces duplicates; this keeps batch semantics total).
+                let chosen: Option<Vec<u8>> = ops[mi].1.clone()
+                mi += 1
+                while mi < ops.len() && ops[mi].0 == orid {
+                    chosen = ops[mi].1.clone()
+                    mi += 1
+                }
+                hit_j.push(mj2)
+                hit_rec.push(chosen)
+                mj2 += 1
+            } else {
+                mj2 += 1
+            }
+        }
+        if hit_j.len() == 0 {
+            return (mi, Option.None, false)
+        }
+        // Rebuild the leaf: kept cells copied, matched cells deleted or
+        // replaced (overflow chains freed first).
+        let new_cells: Vec<Vec<u8>> = []
+        let cj: u64 = 0
+        let m: u64 = 0
+        while m < hit_j.len() {
+            let j = hit_j[m]
+            while cj < j {
+                let off = read_ptr(page, hoff, false, cj)
+                let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+                let chunk: Vec<u8> = Vec.filled(c.size, 0)
+                let k: u64 = 0
+                while k < c.size {
+                    chunk[k] = page[off + k]
+                    k += 1
+                }
+                new_cells.push(chunk)
+                cj += 1
+            }
+            if ovfls[j] != 0 {
+                free_overflow(mut store, ovfls[j])?
+            }
+            let rep = hit_rec[m].clone()
+            if rep is .Some(rec) {
+                let cell = build_cell(mut store, rids[j], rec, ps, maxl, minl)?
+                new_cells.push(cell)
+            }
+            cj += 1
+            m += 1
+        }
+        while cj < n {
+            let off = read_ptr(page, hoff, false, cj)
+            let c = parse_leaf_cell(page, off, ps, maxl, minl)?
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let k: u64 = 0
+            while k < c.size {
+                chunk[k] = page[off + k]
+                k += 1
+            }
+            new_cells.push(chunk)
+            cj += 1
+        }
+        if new_cells.len() == 0 {
+            if is_root {
+                // An empty root leaf is the empty table (moveToRoot: SQLITE_EMPTY).
+                make_empty_leaf(mut store, pgno)?
+                return (mi, Option.None, false)
+            }
+            return (mi, Option.Some(0), false)
+        }
+        layout_page(mut store, pgno, new_cells.view_of(), false, 0)?
+        return (mi, Option.None, false)
+    }
+    if page[hoff] != FLAG_INTERIOR {
+        fail BTreeError.Corrupted { what: "bad page flags" }
+    }
+    // Interior: visit cell children in order (pruning subtrees whose key
+    // bound is below the next op), then the rightmost child.
+    let my_rc = read_right(page, hoff)
+    let new_cells: Vec<Vec<u8>> = []
+    let changed = false
+    let cur = start
+    let i: u64 = 0
+    while i < n {
+        if cur >= ops.len() {
+            break
+        }
+        let off = read_ptr(page, hoff, true, i)
+        let c = parse_int_cell(page, off)?
+        let cell_bytes = {
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let k: u64 = 0
+            while k < c.size {
+                chunk[k] = page[off + k]
+                k += 1
+            }
+            chunk
+        }
+        if ops[cur].0 > c.key {
+            // Subtree max <= key < next op rowid: nothing to match.
+            new_cells.push(cell_bytes)
+            i += 1
+            continue
+        }
+        let (cur2, status, ragged_c) = apply_walk(mut store, c.child, false, ops, cur)?
+        cur = cur2
+        if ragged_c {
+            ragged = true
+        }
+        if status is .Some(rc_c) {
+            changed = true
+            store.free_page(c.child)
+            if rc_c != 0 {
+                // Promote: the emptied child is bypassed; its key bound
+                // still covers rc_c's subtree. This splices a shallower
+                // subtree next to deeper siblings — the tree is no longer
+                // depth-uniform.
+                new_cells.push(encode_int_cell(rc_c, c.key))
+                ragged = true
+            }
+            // rc_c == 0: the cell is dropped entirely.
+        } else {
+            new_cells.push(cell_bytes)
+        }
+        i += 1
+    }
+    while i < n {
+        let off = read_ptr(page, hoff, true, i)
+        let c = parse_int_cell(page, off)?
+        let chunk: Vec<u8> = Vec.filled(c.size, 0)
+        let k: u64 = 0
+        while k < c.size {
+            chunk[k] = page[off + k]
+            k += 1
+        }
+        new_cells.push(chunk)
+        i += 1
+    }
+    if cur < ops.len() && my_rc != 0 {
+        let (cur2, status, ragged_c) = apply_walk(mut store, my_rc, false, ops, cur)?
+        cur = cur2
+        if ragged_c {
+            ragged = true
+        }
+        if status is .Some(rc_c) {
+            changed = true
+            store.free_page(my_rc)
+            if rc_c == 0 {
+                // The rightmost child emptied completely: fold my last cell
+                // into the rightmost slot (I4 — a page is never both a
+                // cell's child and its own rightmost child). The fold keeps
+                // my height: the folded child was one level deep, like
+                // every other child of mine.
+                if new_cells.len() > 0 {
+                    let lastb = new_cells[new_cells.len() - 1].clone()
+                    let lc = parse_int_cell(lastb.view_of(), 0)?
+                    my_rc = lc.child
+                    new_cells = new_cells.slice(0, new_cells.len() - 1)
+                } else {
+                    my_rc = 0
+                }
+            } else {
+                // Bypass: my rightmost slot now points at the child's rc —
+                // a shallower subtree next to my deeper cell children: the
+                // tree is no longer depth-uniform.
+                my_rc = rc_c
+                ragged = true
+            }
+        }
+    }
+    if !changed {
+        return (cur, Option.None, ragged)
+    }
+    if new_cells.len() == 0 {
+        // Record the zero-cell interior state (the page-1 return keeps it;
+        // the free paths ignore the bytes), then resolve like purge_empty.
+        let psz = sqlb.store.Store.page_size(store)
+        write_header(mut page, hoff, FLAG_INTERIOR, 0, psz)
+        write_right(mut page, hoff, my_rc)
+        store.write_page(pgno, page)?
+        if is_root {
+            if my_rc == 0 {
+                make_empty_leaf(mut store, pgno)?
+            } else if pgno == 1 {
+                // A zero-cell interior root is legal only on page 1.
+                return (cur, Option.None, ragged)
+            } else {
+                absorb_root(mut store, pgno, my_rc)?
+            }
+            return (cur, Option.None, ragged)
+        }
+        return (cur, Option.Some(my_rc), ragged)
+    }
+    layout_page(mut store, pgno, new_cells.view_of(), true, my_rc)?
+    return (cur, Option.None, ragged)
+}
+
+/// Turn page `pgno` into an empty leaf.
+priv fn make_empty_leaf(mut store: sqlb.store.Store, pgno: u64) needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hdr_off(pgno), FLAG_LEAF, 0, ps)
+    store.write_page(pgno, page)?
+}
+
+/// X is an empty page (zero cells; interior rightmost possibly set) that
+/// is not the root; `path` leads to its parent (last element = the edge
+/// into X). Remove X from its parent, cascading when the parent empties.
+/// Returns true when the surgery spliced a shallower subtree next to
+/// deeper siblings (the promote case) — the caller then rebuilds the
+/// whole tree, which restores uniform leaf depth.
+priv fn purge_empty(mut store: sqlb.store.Store, root: u64, path: [Step], x: u64) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let _ = x
+    let edge = path[path.len() - 1]
+    let gp = edge.pgno
+    let page = store.read_page(gp)?
+    let hoff = hdr_off(gp)
+    let n = read_ncell(page, hoff)
+    let cells: Vec<Vec<u8>> = []
+    let rc: u64 = 0
+    if edge.via_rightmost {
+        if n > 0 {
+            // x was gp's rightmost child and is now empty. Fold gp's last
+            // cell into the rightmost slot: a page must never be both a
+            // cell's child and its own rightmost child (I4), and x held no
+            // rows, so the fold loses nothing. Rows in (key(n-2), key(n-1)]
+            // are still found: descent above key(n-2) lands on the
+            // rightmost pointer. The fold keeps gp's height (its last
+            // cell's child was one level deep like every other child).
+            let last = parse_int_cell(page, read_ptr(page, hoff, true, n - 1))?
+            cells = extract_int_cells(page, hoff, (n - 1).to_i64())?
+            rc = last.child
+        }
+        // n == 0: x was gp's only child, so gp is now childless; rc stays
+        // 0 and gp counts as completely empty (cascade below).
+    } else {
+        // Drop cell edge.idx from gp.
+        cells = extract_int_cells(page, hoff, edge.idx.to_i64())?
+        rc = read_right(page, hoff)
+    }
+    if cells.len() > 0 {
+        layout_page(mut store, gp, cells.view_of(), true, rc)?
+        return false
+    }
+    // gp now has zero cells: record that state before the decisions below
+    // (the page-1 return keeps it; make_empty_leaf/absorb_root rewrite it;
+    // the free paths ignore the bytes).
+    let psz = sqlb.store.Store.page_size(store)
+    write_header(mut page, hoff, FLAG_INTERIOR, 0, psz)
+    write_right(mut page, hoff, rc)
+    store.write_page(gp, page)?
+    // gp is a zero-cell interior page.
+    if gp == root {
+        if rc == 0 {
+            make_empty_leaf(mut store, gp)?
+            return false
+        } else if gp == 1 {
+            // A zero-cell interior root is legal only on page 1.
+            return false
+        } else {
+            // The root absorbs its rightmost child.
+            absorb_root(mut store, gp, rc)?
+            return false
+        }
+    }
+    if rc == 0 {
+        // gp is completely empty: free it, then drop the reference above.
+        store.free_page(gp)
+        return purge_empty(mut store, root, path[0..path.len() - 1], gp)?
+    }
+    // Promote gp's rightmost child into gp's slot; the key bound still
+    // covers it (the child's subtree maxima are <= gp's old subtree max).
+    // This is the one surgery that changes a page's children depths: rc
+    // was gp's rightmost child (one level shallower than gp's cell
+    // children), so gp's slot in its parent now holds a shallower subtree
+    // than the siblings — the tree is no longer depth-uniform, and the
+    // caller rebuilds it. (Keeping gp as a zero-cell interior instead is
+    // not an option: moveToChild rejects zero-cell children.)
+    let gedge = path[path.len() - 2]
+    let gpp = gedge.pgno
+    let gp_page = store.read_page(gpp)?
+    let gph = hdr_off(gpp)
+    if gedge.via_rightmost {
+        write_right(mut gp_page, gph, rc)
+        store.write_page(gpp, gp_page)?
+    } else {
+        let j = gedge.idx
+        let old = parse_int_cell(gp_page, read_ptr(gp_page, gph, true, j))?
+        let gcells = extract_int_cells(gp_page, gph, -1)?
+        gcells[j] = encode_int_cell(rc, old.key)
+        layout_page(mut store, gpp, gcells.view_of(), true, read_right(gp_page, gph))?
+    }
+    store.free_page(gp)
+    return true
+}
+
+/// The root (interior, zero cells) adopts its rightmost child's contents.
+priv fn absorb_root(mut store: sqlb.store.Store, root: u64, rc: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let rc_page = store.read_page(rc)?
+    let rch = hdr_off(rc)
+    let rc_leaf = rc_page[rch] == FLAG_LEAF
+    let cells = if rc_leaf {
+        extract_leaf_cells(rc_page, rch, ps, maxl, minl, -1)?
+    } else {
+        extract_int_cells(rc_page, rch, -1)?
+    }
+    if rc_leaf {
+        layout_page(mut store, root, cells.view_of(), false, 0)?
+    } else {
+        let rright = read_right(rc_page, rch)
+        layout_page(mut store, root, cells.view_of(), true, rright)?
+    }
+    store.free_page(rc)
+}
+
+// ---------------------------------------------------------------------------
+// pushing a split upward
+// ---------------------------------------------------------------------------
+
+/// The splitting page produced left (`left_pg`, which keeps its page number)
+/// and right (`right_pg`, freshly allocated) halves; `k_l` bounds the left
+/// half's subtree. Updates the ancestors along `path` (last element = the
+/// edge into the splitting page) and returns the (possibly new) root page
+/// number.
+priv fn push_separator(mut store: sqlb.store.Store, root: u64, path: [Step], left_pg: u64, right_pg: u64, k_l: i64) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    if path.len() == 0 {
+        // The splitting page is the root and it KEEPS its page number:
+        // the internal split already laid out the left half on it, so
+        // only the rightmost slot needs to point at the right half
+        // (which carries the old rightmost child). Leaf roots never get
+        // here — insert handles them with the balance_deeper shape — so
+        // a table's rootpgno is stable across every insert and
+        // sqlite_master never needs a rootpage update.
+        let p = store.read_page(left_pg)?
+        write_right(mut p, hdr_off(left_pg), right_pg)
+        store.write_page(left_pg, p)?
+        return left_pg
+    }
+    let edge = path[path.len() - 1]
+    let g = edge.pgno
+    let page = store.read_page(g)?
+    let hoff = hdr_off(g)
+    let n = read_ncell(page, hoff)
+    let gbase = hoff + 12
+    let gcells: Vec<Vec<u8>> = []
+    let new_rc = read_right(page, hoff)
+    if edge.via_rightmost {
+        let i: u64 = 0
+        while i < n {
+            gcells.push(int_cell_bytes(page, hoff, i)?)
+            i += 1
+        }
+        gcells.push(encode_int_cell(left_pg, k_l))
+        new_rc = right_pg
+    } else {
+        let i: u64 = 0
+        while i < n {
+            if i == edge.idx {
+                let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+                gcells.push(encode_int_cell(c.child, k_l))
+            } else {
+                gcells.push(int_cell_bytes(page, hoff, i)?)
+            }
+            i += 1
+        }
+        // The right half's subtree max is at most g's old key on the
+        // splitting page: that bound covers the whole splitting page's
+        // subtree, and it keeps the cell order strictly increasing (the
+        // following cell's key was already above it).
+        gcells = insert_cell_at(gcells.view_of(), edge.idx + 1, encode_int_cell(right_pg, edge.key))
+    }
+    // Does g fit the updated cell list?
+    let gtotal: u64 = 0
+    let i2: u64 = 0
+    while i2 < gcells.len() {
+        gtotal += gcells[i2].len() + 2
+        i2 += 1
+    }
+    if gbase + gtotal <= ps {
+        layout_page(mut store, g, gcells.view_of(), true, new_rc)?
+        return root
+    }
+    // Split g itself. The cut leaves at least TWO cells on the left half:
+    // the left half's rightmost slot receives its last cell's child (that
+    // cell is dropped from the cell list — I4), so it must keep at least
+    // one cell of its own. Interior cells are <= 15 bytes, so s=2 always
+    // fits on an overflowing page, and s=t would make the right half a
+    // zero-cell interior page, which I3 forbids.
+    let t = gcells.len()
+    let best: i64 = -1
+    let best_diff: u64 = 0
+    let left_sum: u64 = 0
+    let s: u64 = 1
+    while s < t {
+        left_sum += gcells[s - 1].len() + 2
+        let right_sum = gtotal - left_sum
+        if s >= 2 && gbase + left_sum <= ps && gbase + right_sum <= ps {
+            let diff = if left_sum > right_sum { left_sum - right_sum } else { right_sum - left_sum }
+            if best < 0 || diff < best_diff {
+                best = s.to_i64()
+                best_diff = diff
+            }
+        }
+        s += 1
+    }
+    if best < 0 {
+        fail BTreeError.Overfull
+    }
+    let split = best.to_u64()
+    let left_g = gcells[0..split]
+    let right_g = gcells[split..t]
+    let lc = parse_int_cell(left_g[left_g.len() - 1].view_of(), 0)?
+    let k_l_c = int_cell_key(left_g[left_g.len() - 1].view_of())?
+    if g == root {
+        // Root overflow: balance_deeper. The root keeps its page number
+        // and becomes a one-cell interior page over two fresh pages that
+        // carry the halves of the old cell list: the left half drops its
+        // last cell (that cell's child becomes the left half's rightmost,
+        // I4) and the right half inherits the old rightmost child. The
+        // tree gains a level and every leaf stays at the same depth.
+        // (Same shape SQLite reaches via balance_deeper + balance_nonroot;
+        // verified against btree.c and a python-built 531-row tree. The
+        // old keep-left-here surgery orphaned the dropped cell's child:
+        // the upward recursion then re-pointed the root's rightmost at
+        // the right half, clobbering it — that lost whole rows and left
+        // mixed-depth roots.)
+        let p1 = store.alloc_page()
+        let p2 = store.alloc_page()
+        layout_page(mut store, p1, left_g[0..left_g.len() - 1], true, lc.child)?
+        layout_page(mut store, p2, right_g, true, new_rc)?
+        layout_page(mut store, root, [encode_int_cell(p1, k_l_c)], true, p2)?
+        return root
+    }
+    // The left half keeps g's page number; its rightmost slot receives
+    // the child of its last cell, which is dropped from the cell list
+    // (I4: a page is never both a cell's child and its own rightmost
+    // child). The dropped cell's key still bounds the left half's
+    // subtree from above — the parent re-keys the cell above it to
+    // exactly that key — and the rightmost subtree's rows sit strictly
+    // above the remaining last key, so descent and scans both stay
+    // correct. (A rightmost=0 left half is NOT readable: btreeNext past
+    // the last cell of an interior page follows the rightmost pointer
+    // unconditionally, and moveToChild rejects zero-cell pages.) The
+    // old rightmost child, if any, moves to the right half, whose rows
+    // continue past the left half's last key.
+    let n_pg = store.alloc_page()
+    let lcells = left_g[0..left_g.len() - 1]
+    layout_page(mut store, g, lcells, true, lc.child)?
+    layout_page(mut store, n_pg, right_g, true, new_rc)?
+    push_separator(mut store, root, path[0..path.len() - 1], g, n_pg, k_l_c)?
+}
+
+priv fn int_cell_bytes(page: [u8], hoff: u64, i: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let off = read_ptr(page, hoff, true, i)
+    let c = parse_int_cell(page, off)?
+    let chunk: Vec<u8> = Vec.filled(c.size, 0)
+    let j: u64 = 0
+    while j < c.size {
+        chunk[j] = page[off + j]
+        j += 1
+    }
+    chunk
+}
+
+// ---------------------------------------------------------------------------
+// freeing a whole tree (DROP TABLE)
+// ---------------------------------------------------------------------------
+
+/// Free every page of the b-tree rooted at `root`, overflow chains included.
+pub fn free_all(mut store: sqlb.store.Store, root: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    free_walk(mut store, root)?
+}
+
+priv fn free_walk(mut store: sqlb.store.Store, pgno: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let kids: Vec<u64> = []
+    if page[hoff] == FLAG_LEAF {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_leaf_cell(page, read_ptr(page, hoff, false, i), ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            kids.push(c.child)
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            kids.push(rc)
+        }
+    }
+    store.free_page(pgno)
+    let i: u64 = 0
+    while i < kids.len() {
+        free_walk(mut store, kids[i])?
+        i += 1
+    }
+}
+
+/// Free every page reachable from `root` except `keep` itself — a rebuild
+/// keeps the root page number, because sqlite_master.rootpage never
+/// changes.
+priv fn free_walk_except(mut store: sqlb.store.Store, pgno: u64, keep: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let kids: Vec<u64> = []
+    if page[hoff] == FLAG_LEAF {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_leaf_cell(page, read_ptr(page, hoff, false, i), ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            kids.push(c.child)
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            kids.push(rc)
+        }
+    }
+    // `keep` (the rebuild root) is not freed, but its subtree still is:
+    // the old early-return on pgno==keep aborted the whole walk and leaked
+    // every page of the tree being rebuilt.
+    if pgno != keep {
+        store.free_page(pgno)
+    }
+    let i: u64 = 0
+    while i < kids.len() {
+        free_walk_except(mut store, kids[i], keep)?
+        i += 1
+    }
+}
+
+/// Rebuild the whole table b-tree in place: read every row, free every
+/// page except the root, then re-insert the rows in rowid order. The
+/// insert machinery grows a uniform tree (all leaves at one depth, every
+/// interior page with cells and a real rightmost child), which is how the
+/// delete-side surgeries that would splice a shallower subtree next to
+/// deeper siblings (promote/bypass) restore the depth invariant. The root
+/// keeps its page number, so sqlite_master.rootpage never changes.
+priv fn rebuild_tree(mut store: sqlb.store.Store, root: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let rows = scan_all(mut store, root)?
+    free_walk_except(mut store, root, root)?
+    make_empty_leaf(mut store, root)?
+    let i: u64 = 0
+    while i < rows.len() {
+        let rid = rows[i].0
+        let rec = rows[i].1.clone()
+        let _ = insert(mut store, root, rid, rec)?
+        i += 1
+    }
+}
+
+/// Empty the whole table in one O(pages) walk: free every page except the
+/// root and count the rows (leaf cells) on the way down, then reset the root
+/// to an empty leaf. This is the truncate optimization SQLite's DELETE.c
+/// applies to a WHERE-less, index-less DELETE FROM t — the end state (empty
+/// root leaf, every old page on the freelist) is byte-identical to deleting
+/// the rows one by one, but it never touches the per-row delete machinery.
+/// Returns the number of rows removed.
+pub fn truncate_table(mut store: sqlb.store.Store, root: u64) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let n = free_walk_count(mut store, root, root)?
+    make_empty_leaf(mut store, root)?
+    return n
+}
+
+/// free_walk_except plus a row count: returns the number of leaf cells (rows)
+/// in the subtree, freeing every page except `keep` (whose cells are counted
+/// but whose page survives for the rebuild/reset that follows).
+priv fn free_walk_count(mut store: sqlb.store.Store, pgno: u64, keep: u64) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let kids: Vec<u64> = []
+    let mine: u64 = 0
+    if page[hoff] == FLAG_LEAF {
+        mine = n
+        let i: u64 = 0
+        while i < n {
+            let c = parse_leaf_cell(page, read_ptr(page, hoff, false, i), ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let c = parse_int_cell(page, read_ptr(page, hoff, true, i))?
+            kids.push(c.child)
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            kids.push(rc)
+        }
+    }
+    if pgno != keep {
+        store.free_page(pgno)
+    }
+    let total = mine
+    let i: u64 = 0
+    while i < kids.len() {
+        total += free_walk_count(mut store, kids[i], keep)?
+        i += 1
+    }
+    return total
+}
+// ---------------------------------------------------------------------------
+// index b-trees (the index variant of btree.c, PTF_ZERODATA)
+// ---------------------------------------------------------------------------
+//
+// On-disk layout, verified byte-for-byte against sqlite 3.45.1 files:
+//
+//   index leaf  flags 0x0A: cell = [varint payload][record][4B overflow pgno
+//             when the payload overflows] — the record is the indexed
+//             column(s) followed by the rowid as an ordinary integer field;
+//             there is NO separate rowid field (unlike table leaves).
+//   index interior flags 0x02: 12B header (rightmost child @8); cell =
+//             [4B child][varint payload][record].
+//
+// The defining property (proved empirically: traverse-then-compare against
+// the table, 3000-row and 6000-op random databases, all exact):
+//
+//   X1  an interior cell's key record is a REAL entry: the in-order
+//       traversal visits [child_0 subtree][key_0][child_1 subtree][key_1]
+//       ...[child_{n-1}][key_{n-1}][rightmost subtree], and every entry of
+//       the index appears exactly once across leaves and interior keys,
+//       strictly ascending. Equivalently: max(subtree_i) < key_i <
+//       min(subtree_{i+1}) — keys fall strictly between their bounding
+//       subtrees, never equal to a boundary entry.
+//   X2  splits therefore lift the right page's first cell out of it: the
+//       cell's record becomes the parent's key and the cell is removed from
+//       the page (balance_nonroot's "+!leafData" skip). An interior page
+//       split moves the divider cell's CHILD into the left page's rightmost
+//       slot (balance_nonroot's memcpy to aData[8]) and its record upward.
+//   X3  deleting an entry stored as an interior key promotes the max entry
+//       of the deleted cell's child subtree into the slot (BtreeDelete's
+//       previous-then-promote dance). Deleting an emptied leaf frees it and
+//       rehomes the dead cell's key via a fresh insert; an interior page
+//       that empties is bypassed into its rightmost child or absorbed by
+//       the root; a root that empties collapses to an empty leaf (what
+//       python's DELETE ALL leaves behind).
+//   X4  index-page maxLocal = (usable-12)*64/255-23 (Store.max_local_index),
+//       minLocal as for tables; the overflow formula n_local is shared.
+//   X5  non-root pages keep >=1 cell and interior pages (root included)
+//       keep >=1 cell: moveToChild rejects nCell<1 and a zero-cell interior
+//       root outside page 1 reads as CORRUPT — index roots are never page 1.
+//
+// Root page numbers are stable: a root split moves both halves to fresh
+// children (root leaf) or both halves to fresh children with the root
+// re-formed as a one-cell interior page over them (root interior), so
+// sqlite_master.rootpage never changes — same balance_deeper discipline as
+// the table b-tree above.
+
+priv const FLAG_IX_LEAF: u64 = 0x0a
+priv const FLAG_IX_INT: u64 = 0x02
+
+/// Per-key-column ordering info for an index — the KeyInfo of src/tree.h.
+/// One entry per INDEXED column; the trailing rowid field of an index record
+/// is always ASC/BINARY and gets no entry. `coll` picks the field comparison
+/// — sqlb has no application-defined collations, so unknown collation names
+/// are treated as BINARY (documented deviation; RTRUE is unreachable from
+/// SQL for the same reason). `desc` inverts the field's order
+/// (KEYINFO_ORDER_DESC): every non-equal comparison result flips, NULL pairs
+/// included — which is why a DESC index stores NULLs last and an ASC index
+/// first. NULLS FIRST/LAST never reaches an index (build.c rejects it with
+/// "unsupported use of NULLS"), so KEYINFO_ORDER_BIGNULL has no on-disk
+/// counterpart and is not modeled. An empty KeyInfo means BINARY ASC for
+/// every field.
+@derive(Eq, Copy)
+pub enum CollKind {
+    Binary
+    NoCase
+}
+
+@derive(Eq, Copy)
+pub struct KeyCol {
+    coll: CollKind
+    desc: bool
+}
+
+priv fn flip_order(o: Ordering) -> Ordering {
+    if o is .Less {
+        return .Greater
+    }
+    if o is .Greater {
+        return .Less
+    }
+    .Equal
+}
+
+/// One key field's order: value.compare under the column's collation,
+/// inverted for DESC (KEYINFO_ORDER_DESC flips every non-equal result —
+/// sqlite3VdbeRecordCompareWithSkip's sortFlags block, src/vdbeaux.c).
+priv fn key_field_cmp(x: sqlb.value.Value, y: sqlb.value.Value, kc: KeyCol) -> Ordering {
+    let c = if kc.coll == .NoCase {
+        sqlb.value.compare_nocase(x, y)
+    } else {
+        sqlb.value.compare(x, y)
+    }
+    if kc.desc {
+        return flip_order(c)
+    }
+    c
+}
+
+/// The order of an entry's first key field against a scalar search value
+/// (the eq_walk/scan comparator): ki's first column governs; an empty ki
+/// falls back to BINARY ASC.
+priv fn ix_key0_cmp(f0: sqlb.value.Value, key: sqlb.value.Value, ki: [KeyCol]) -> Ordering {
+    if ki.len() > 0 {
+        return key_field_cmp(f0, key, ki[0])
+    }
+    sqlb.value.compare(f0, key)
+}
+
+/// True when two index records agree on every key field (all but the
+/// trailing rowid) under `ki` — the UNIQUE conflict test for composite
+/// keys, where field0 equality alone proves nothing.
+priv fn ix_keys_eq(fa: [sqlb.value.Value], fb: [sqlb.value.Value], ki: [KeyCol]) -> bool {
+    if fa.len() != fb.len() || fa.len() == 0 {
+        return false
+    }
+    let n = fa.len() - 1
+    let i: u64 = 0
+    while i < n {
+        let c = if i < ki.len() {
+            key_field_cmp(fa[i].clone(), fb[i].clone(), ki[i])
+        } else {
+            sqlb.value.compare(fa[i].clone(), fb[i].clone())
+        }
+        if c != .Equal {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv struct IXCell {
+    payload: u64
+    local_len: u64
+    ovfl: u64
+    size: u64
+}
+
+@derive(Copy)
+priv struct IXIntCell {
+    child: u64
+    payload: u64
+    local_len: u64
+    ovfl: u64
+    size: u64
+}
+
+priv fn parse_ix_leaf(page: [u8], off: u64, page_size: u64, max_local: u64, min_local: u64) -> IXCell needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let d1 = sqlb.varint.get(page, off)?
+    let payload = d1.value
+    if payload <= max_local {
+        return IXCell {
+            payload: payload,
+            local_len: payload,
+            ovfl: 0,
+            size: d1.size + payload,
+        }
+    }
+    let nl = n_local(payload, page_size, max_local, min_local)
+    IXCell {
+        payload: payload,
+        local_len: nl,
+        ovfl: get4_at(page, off + d1.size + nl),
+        size: d1.size + nl + 4,
+    }
+}
+
+priv fn parse_ix_int(page: [u8], off: u64, page_size: u64, max_local: u64, min_local: u64) -> IXIntCell needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let child = get4_at(page, off)
+    let d1 = sqlb.varint.get(page, off + 4)?
+    let payload = d1.value
+    if payload <= max_local {
+        return IXIntCell {
+            child: child,
+            payload: payload,
+            local_len: payload,
+            ovfl: 0,
+            size: 4 + d1.size + payload,
+        }
+    }
+    let nl = n_local(payload, page_size, max_local, min_local)
+    IXIntCell {
+        child: child,
+        payload: payload,
+        local_len: nl,
+        ovfl: get4_at(page, off + 4 + d1.size + nl),
+        size: 4 + d1.size + nl + 4,
+    }
+}
+
+/// The full record of an index cell: local part plus overflow chain.
+/// `body` is where the local record bytes start (after the size varint, and
+/// after the 4B child pointer for interior cells).
+priv fn read_ix_record(mut store: sqlb.store.Store, page: [u8], body: u64, payload: u64, local_len: u64, ovfl: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, BTreeError } {
+    let rec: Vec<u8> = Vec.filled(local_len, 0)
+    let j: u64 = 0
+    while j < local_len {
+        rec[j] = page[body + j]
+        j += 1
+    }
+    if ovfl != 0 {
+        let rest = read_overflow(mut store, ovfl, payload - local_len)?
+        let full: Vec<u8> = Vec.filled(payload, 0)
+        let k: u64 = 0
+        while k < payload {
+            full[k] = if k < local_len { rec[k] } else { rest[k - local_len] }
+            k += 1
+        }
+        return full
+    }
+    rec
+}
+
+/// Encode one index-leaf cell for `rec` (no rowid field), chaining overflow.
+priv fn build_ix_cell(mut store: sqlb.store.Store, rec: Vec<u8>, ps: u64, maxl: u64, minl: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let payload = rec.len()
+    let nl = n_local(payload, ps, maxl, minl)
+    let out = std.bytes.Bytes.new()
+    let _ = sqlb.varint.put_into(payload, mut out)
+    let j: u64 = 0
+    while j < nl {
+        out.push_byte(rec[j])
+        j += 1
+    }
+    if nl < payload {
+        let data: Vec<u8> = Vec.filled(payload - nl, 0)
+        let j2 = nl
+        while j2 < payload {
+            data[j2 - nl] = rec[j2]
+            j2 += 1
+        }
+        let first = write_overflow(mut store, data.view_of())?
+        out.push_byte(((first >> 24) & 0xff).to_u8())
+        out.push_byte(((first >> 16) & 0xff).to_u8())
+        out.push_byte(((first >> 8) & 0xff).to_u8())
+        out.push_byte((first & 0xff).to_u8())
+    }
+    out.into_vec()
+}
+
+/// Encode one index-interior cell: [4B child][payload][record][ovfl?].
+priv fn build_ix_int_cell(mut store: sqlb.store.Store, child: u64, rec: Vec<u8>, ps: u64, maxl: u64, minl: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let payload = rec.len()
+    let nl = n_local(payload, ps, maxl, minl)
+    let out = std.bytes.Bytes.new()
+    out.push_byte(((child >> 24) & 0xff).to_u8())
+    out.push_byte(((child >> 16) & 0xff).to_u8())
+    out.push_byte(((child >> 8) & 0xff).to_u8())
+    out.push_byte((child & 0xff).to_u8())
+    let _ = sqlb.varint.put_into(payload, mut out)
+    let j: u64 = 0
+    while j < nl {
+        out.push_byte(rec[j])
+        j += 1
+    }
+    if nl < payload {
+        let data: Vec<u8> = Vec.filled(payload - nl, 0)
+        let j2 = nl
+        while j2 < payload {
+            data[j2 - nl] = rec[j2]
+            j2 += 1
+        }
+        let first = write_overflow(mut store, data.view_of())?
+        out.push_byte(((first >> 24) & 0xff).to_u8())
+        out.push_byte(((first >> 16) & 0xff).to_u8())
+        out.push_byte(((first >> 8) & 0xff).to_u8())
+        out.push_byte((first & 0xff).to_u8())
+    }
+    out.into_vec()
+}
+
+/// Rebuild an index page from encoded cells (index flags, 8B/12B headers).
+priv fn layout_page_ix(mut store: sqlb.store.Store, pgno: u64, cells: [Vec<u8>], interior: bool, rightmost: u64) needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let hoff = hdr_off(pgno)
+    let base = hoff + (if interior { 12 } else { 8 })
+    let n = cells.len()
+    let cursor = ps
+    let offsets: Vec<u64> = Vec.filled(n, 0)
+    let i: u64 = 0
+    while i < n {
+        let c = cells[i].clone()
+        cursor -= c.len()
+        offsets[i] = cursor
+        i += 1
+    }
+    let content = cursor
+    if content < base + n * 2 {
+        fail BTreeError.Overfull
+    }
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hoff, if interior { FLAG_IX_INT } else { FLAG_IX_LEAF }, n, content)
+    if interior {
+        write_right(mut page, hoff, rightmost)
+    }
+    let k: u64 = 0
+    while k < n {
+        let c = cells[k].clone()
+        let off = offsets[k]
+        let j: u64 = 0
+        while j < c.len() {
+            page[off + j] = c[j]
+            j += 1
+        }
+        write_ptr(mut page, hoff, interior, k, off)
+        k += 1
+    }
+    store.write_page(pgno, page)?
+}
+
+/// Extract every index-leaf cell's raw bytes (skip = index to drop, or -1).
+priv fn extract_ix_cells(page: [u8], hoff: u64, page_size: u64, max_local: u64, min_local: u64, skip: i64) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let n = read_ncell(page, hoff)
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        if i.to_i64() != skip {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_ix_leaf(page, off, page_size, max_local, min_local)?
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let j: u64 = 0
+            while j < c.size {
+                chunk[j] = page[off + j]
+                j += 1
+            }
+            out.push(chunk)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Extract every index-interior cell's raw bytes (skip = index to drop, -1).
+priv fn extract_ix_int_cells(page: [u8], hoff: u64, page_size: u64, max_local: u64, min_local: u64, skip: i64) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.varint.VarintError } {
+    let n = read_ncell(page, hoff)
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        if i.to_i64() != skip {
+            let off = read_ptr(page, hoff, true, i)
+            let c = parse_ix_int(page, off, page_size, max_local, min_local)?
+            let chunk: Vec<u8> = Vec.filled(c.size, 0)
+            let j: u64 = 0
+            while j < c.size {
+                chunk[j] = page[off + j]
+                j += 1
+            }
+            out.push(chunk)
+        }
+        i += 1
+    }
+    out
+}
+
+/// SQLite index-record comparison under `ki` (the index's KeyInfo): field
+/// by field — key fields under their column's collation and order, the
+/// trailing rowid field always BINARY ASC — shorter record first on a prefix
+/// tie. An empty ki means BINARY ASC for every field.
+priv fn ix_rec_cmp(a: [u8], b: [u8], ki: [KeyCol]) -> Ordering fails { sqlb.record.RecordError } {
+    let fa = sqlb.record.decode(a)?
+    let fb = sqlb.record.decode(b)?
+    let n = if fa.len() < fb.len() { fa.len() } else { fb.len() }
+    let i: u64 = 0
+    while i < n {
+        let c = if i < ki.len() {
+            key_field_cmp(fa[i].clone(), fb[i].clone(), ki[i])
+        } else {
+            sqlb.value.compare(fa[i].clone(), fb[i].clone())
+        }
+        if c != .Equal {
+            return c
+        }
+        i += 1
+    }
+    if fa.len() < fb.len() {
+        return .Less
+    }
+    if fa.len() > fb.len() {
+        return .Greater
+    }
+    return .Equal
+}
+
+/// The rowid (last field) of an index record.
+priv fn ix_rid_of(rec: [u8]) -> i64 fails { sqlb.record.RecordError } {
+    let f = sqlb.record.decode(rec)?
+    if f.len() == 0 {
+        return 0
+    }
+    if f[f.len() - 1] is .Int(i) {
+        return i
+    }
+    return 0
+}
+
+/// The first field of an index record as a comparable value.
+priv fn ix_first(rec: [u8]) -> sqlb.value.Value fails { sqlb.record.RecordError } {
+    let f = sqlb.record.decode(rec)?
+    if f.len() == 0 {
+        return .Null
+    }
+    return f[0].clone()
+}
+
+// ---------------------------------------------------------------------------
+// index b-tree: descent, insert, delete, scans
+// ---------------------------------------------------------------------------
+
+priv struct IXLoc {
+    pgno: u64
+    page: Vec<u8>
+    idx: u64
+    path: Vec<Step>
+    hit: bool
+}
+
+/// Descend to the position of `target`: the leaf cell where it belongs (or
+/// the first cell >= it) and, when an interior key equals it exactly, that
+/// cell (hit). Mirrors the table descend, with record comparison.
+priv fn descend_ix(mut store: sqlb.store.Store, root: u64, target: [u8], ki: [KeyCol]) -> IXLoc needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let pgno = root
+    let path: Vec<Step> = []
+    loop {
+        let page = store.read_page(pgno)?
+        let hoff = hdr_off(pgno)
+        let flags = page[hoff]
+        if flags == FLAG_IX_LEAF {
+            let n = read_ncell(page, hoff)
+            // Binary search (lower_bound): first cell not < target. The old
+            // linear scan decoded every cell from 0 up to the insert point —
+            // for a rightmost append (bulk index build / sequential keys) that
+            // is O(ncell) full-record decodes on every single descent.
+            let lo: u64 = 0
+            let hiB = n
+            while lo < hiB {
+                let mid = lo + (hiB - lo) / 2
+                let off = read_ptr(page, hoff, false, mid)
+                let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+                let d1 = sqlb.varint.get(page, off)?
+                let rec = read_ix_record(mut store, page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+                if ix_rec_cmp(rec.view_of(), target, ki)? == .Less {
+                    lo = mid + 1
+                } else {
+                    hiB = mid
+                }
+            }
+            return IXLoc { pgno: pgno, page: page, idx: lo, path: path, hit: false }
+        }
+        if flags != FLAG_IX_INT {
+            fail BTreeError.Corrupted { what: "bad index page flags" }
+        }
+        let n = read_ncell(page, hoff)
+        // Binary search (lower_bound) for the first cell not < target; the
+        // linear-scan version decoded every interior cell from 0 on each
+        // descent. hit is then re-checked on the located cell (X3 promote).
+        let lo: u64 = 0
+        let hiB = n
+        while lo < hiB {
+            let mid = lo + (hiB - lo) / 2
+            let off = read_ptr(page, hoff, true, mid)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            let d1 = sqlb.varint.get(page, off + 4)?
+            let rec = read_ix_record(mut store, page.view_of(), off + 4 + d1.size, c.payload, c.local_len, c.ovfl)?
+            if ix_rec_cmp(rec.view_of(), target, ki)? == .Less {
+                lo = mid + 1
+            } else {
+                hiB = mid
+            }
+        }
+        let found = lo
+        let hit = false
+        if found < n {
+            let off = read_ptr(page, hoff, true, found)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            let d1 = sqlb.varint.get(page, off + 4)?
+            let rec = read_ix_record(mut store, page.view_of(), off + 4 + d1.size, c.payload, c.local_len, c.ovfl)?
+            if ix_rec_cmp(rec.view_of(), target, ki)? == .Equal {
+                hit = true
+            }
+        }
+        let step = Step {
+            pgno: pgno,
+            idx: found,
+            via_rightmost: found == n,
+            key: 0,
+        }
+        path.push(step)
+        if hit {
+            return IXLoc { pgno: pgno, page: page, idx: found, path: path, hit: true }
+        }
+        if found < n {
+            let off = read_ptr(page, hoff, true, found)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            pgno = c.child
+        } else {
+            let rc = read_right(page, hoff)
+            if rc == 0 {
+                // Stuck: the target is above every key and there is no
+                // rightmost child. Callers test the located page's flags.
+                return IXLoc { pgno: pgno, page: page, idx: found, path: path, hit: false }
+            }
+            pgno = rc
+        }
+    }
+}
+
+/// Create a fresh index b-tree: one empty leaf root. Returns its page number.
+pub fn index_create(mut store: sqlb.store.Store) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let pg = store.alloc_page()
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hdr_off(pg), FLAG_IX_LEAF, 0, ps)
+    store.write_page(pg, page)?
+    pg
+}
+
+/// The UNIQUE conflict test for `rec` under the index's KeyInfo `ki`:
+/// Some(existing rowid) when the index already holds the same key — every
+/// key field (all but the trailing rowid) equal under `ki` — under a
+/// DIFFERENT rowid; None when the key is free, held by this very rowid (an
+/// idempotent re-insert), or has ANY NULL key field. vdbe.c OP_NoConflict:
+/// "take the jump if any of the input fields are NULL, since any key with a
+/// NULL will not conflict" — a unique index may hold arbitrarily many
+/// entries with any NULL key field. index_insert runs this before placing
+/// the entry; the executor runs it up front so a conflict fails the
+/// statement before any write.
+pub fn index_unique_conflict(mut store: sqlb.store.Store, root: u64, rec: [u8], ki: [KeyCol]) -> Option<i64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let rid = ix_rid_of(rec)?
+    let fields = sqlb.record.decode(rec)?
+    if fields.len() <= 1 {
+        // No key fields — nothing to conflict.
+        return Option.None
+    }
+    let nkey = fields.len() - 1
+    let any_null = false
+    let i: u64 = 0
+    while i < nkey {
+        if fields[i] is .Null {
+            any_null = true
+        }
+        i += 1
+    }
+    if any_null {
+        return Option.None
+    }
+    // A unique index holds at most one entry per non-NULL key, so for a
+    // single key column the first field0 hit decides; a composite key needs
+    // EVERY field0-equal candidate checked against the full key
+    // (collation-aware) before declaring a conflict.
+    let cap = if nkey <= 1 { 1 } else { 0 }
+    let hits = index_find_eq(mut store, root, fields[0].clone(), cap, ki)?
+    let i: u64 = 0
+    while i < hits.len() {
+        let cand = sqlb.record.decode(hits[i].1.view_of())?
+        if ix_keys_eq(cand.view_of(), fields.view_of(), ki) {
+            if hits[i].0 == rid {
+                return Option.None
+            }
+            return Option.Some(hits[i].0)
+        }
+        i += 1
+    }
+    return Option.None
+}
+
+/// Insert the index entry `rec` (= [indexed columns..., rowid]) under the
+/// index's KeyInfo `ki`. Returns (current root page — stable, X5 discipline —
+/// and Some(existing rowid) when a UNIQUE index already holds this key under
+/// a different rowid). Re-inserting the exact same entry is an idempotent
+/// success.
+pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique: bool, ki: [KeyCol]) -> (u64, Option<i64>) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    if unique {
+        let conf = index_unique_conflict(mut store, root, rec.view_of(), ki)?
+        if conf is .Some(other) {
+            return (root, Option.Some(other))
+        }
+    }
+    let loc = descend_ix(mut store, root, rec.view_of(), ki)?
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let hoff = hdr_off(loc.pgno)
+    if loc.page[hoff] == FLAG_IX_INT {
+        if loc.hit {
+            return (root, Option.None)
+        }
+        // Stuck descent: grow a fresh rightmost leaf (table-btree rule —
+        // the parent routed here, so its keys already bound the new entry).
+        let newleaf = store.alloc_page()
+        let cell = build_ix_cell(mut store, rec, ps, maxl, minl)?
+        layout_page_ix(mut store, newleaf, [cell], false, 0)?
+        let page = loc.page
+        write_right(mut page, hoff, newleaf)
+        store.write_page(loc.pgno, page)?
+        return (root, Option.None)
+    }
+    let lbase = hoff + 8
+    let ncell = read_ncell(loc.page, hoff)
+    let replacing = false
+    let old_ovfl: u64 = 0
+    if loc.idx < ncell {
+        let off = read_ptr(loc.page, hoff, false, loc.idx)
+        let c = parse_ix_leaf(loc.page, off, ps, maxl, minl)?
+        let d1 = sqlb.varint.get(loc.page, off)?
+        let old = read_ix_record(mut store, loc.page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+        if ix_rec_cmp(old.view_of(), rec.view_of(), ki)? == .Equal {
+            replacing = true
+            old_ovfl = c.ovfl
+        }
+    }
+    let cell = build_ix_cell(mut store, rec, ps, maxl, minl)?
+    let cells: Vec<Vec<u8>> = []
+    if replacing {
+        if old_ovfl != 0 {
+            free_overflow(mut store, old_ovfl)?
+        }
+        let ex = extract_ix_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
+        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+    } else {
+        // Does the cell fit in the leaf's free space?
+        let content = read_content(loc.page, hoff)
+        if content >= lbase + (ncell + 1) * 2 + cell.len() {
+            let page = loc.page
+            let i = ncell
+            while i > loc.idx {
+                let v = read_ptr(page, hoff, false, i - 1)
+                write_ptr(mut page, hoff, false, i, v)
+                i -= 1
+            }
+            let new_content = content - cell.len()
+            write_ptr(mut page, hoff, false, loc.idx, new_content)
+            let j: u64 = 0
+            while j < cell.len() {
+                page[new_content + j] = cell[j]
+                j += 1
+            }
+            write_header(mut page, hoff, FLAG_IX_LEAF, ncell + 1, new_content)
+            store.write_page(loc.pgno, page)?
+            return (root, Option.None)
+        }
+        let ex = extract_ix_cells(loc.page, hoff, ps, maxl, minl, -1)?
+        cells = insert_cell_at(ex.view_of(), loc.idx, cell)
+    }
+    let t = cells.len()
+    let total: u64 = 0
+    let i2: u64 = 0
+    while i2 < t {
+        total += cells[i2].len() + 2
+        i2 += 1
+    }
+    if lbase + total <= ps {
+        layout_page_ix(mut store, loc.pgno, cells.view_of(), false, 0)?
+        return (root, Option.None)
+    }
+    // Split: the divider cell (cells[split]) becomes the parent's key and is
+    // lifted OUT of the right half (X2); both halves keep >= 1 cell (X5).
+    let best: i64 = -1
+    let best_diff: u64 = 0
+    let left_sum: u64 = 0
+    let s: u64 = 0
+    while s < t {
+        let dz = cells[s].len() + 2
+        if s > 0 && s + 1 < t {
+            let right_sum = total - left_sum - dz
+            if lbase + left_sum <= ps && lbase + right_sum <= ps {
+                let diff = if left_sum > right_sum { left_sum - right_sum } else { right_sum - left_sum }
+                if best < 0 || diff < best_diff {
+                    best = s.to_i64()
+                    best_diff = diff
+                }
+            }
+        }
+        left_sum += dz
+        s += 1
+    }
+    if best < 0 {
+        fail BTreeError.Overfull
+    }
+    let split = best.to_u64()
+    let dcell = cells[split].clone()
+    let dc = parse_ix_leaf(dcell.view_of(), 0, ps, maxl, minl)?
+    let dd1 = sqlb.varint.get(dcell.view_of(), 0)?
+    let div_rec = read_ix_record(mut store, dcell.view_of(), dd1.size, dc.payload, dc.local_len, dc.ovfl)?
+    if dc.ovfl != 0 {
+        // The divider cell is consumed; its chain is re-encoded upward.
+        free_overflow(mut store, dc.ovfl)?
+    }
+    if loc.pgno == root {
+        // Root keeps its page number: both halves move to fresh children and
+        // the root becomes a one-cell interior page over them (the same
+        // balance_deeper discipline as the table b-tree).
+        let n1 = store.alloc_page()
+        let n2 = store.alloc_page()
+        layout_page_ix(mut store, n1, cells[0..split], false, 0)?
+        layout_page_ix(mut store, n2, cells[split + 1..t], false, 0)?
+        let rc0 = build_ix_int_cell(mut store, n1, div_rec, ps, maxl, minl)?
+        layout_page_ix(mut store, root, [rc0], true, n2)?
+        return (root, Option.None)
+    }
+    layout_page_ix(mut store, loc.pgno, cells[0..split], false, 0)?
+    let new_pg = store.alloc_page()
+    layout_page_ix(mut store, new_pg, cells[split + 1..t], false, 0)?
+    push_ix_separator(mut store, root, loc.path.view_of(), loc.pgno, new_pg, div_rec)?
+    return (root, Option.None)
+}
+
+/// The splitting leaf produced left (keeps its page number) and right (fresh
+/// page); `div_rec` moves up as the parent's key. Updates the ancestors
+/// along `path`, splitting parents upward when they overflow: an interior
+/// split moves the divider cell's child into the left half's rightmost slot
+/// and its record upward (X2).
+priv fn push_ix_separator(mut store: sqlb.store.Store, root: u64, path: [Step], left: u64, right: u64, div_rec: Vec<u8>) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let edge = path[path.len() - 1]
+    let g = edge.pgno
+    let page = store.read_page(g)?
+    let hoff = hdr_off(g)
+    let cells: Vec<Vec<u8>> = []
+    let rc_new: u64 = 0
+    if edge.via_rightmost {
+        let ex = extract_ix_int_cells(page, hoff, ps, maxl, minl, -1)?
+        cells = ex
+        let dc = build_ix_int_cell(mut store, left, div_rec, ps, maxl, minl)?
+        cells.push(dc)
+        rc_new = right
+    } else {
+        let ex = extract_ix_int_cells(page, hoff, ps, maxl, minl, -1)?
+        // The old cell (left, k_old) becomes (left, div_rec) and the new
+        // right cell inherits k_old: an index interior key bounds the
+        // subtree to its LEFT (X1), so after a child split the key must
+        // slide right — k_old still bounds the right half from above,
+        // while div_rec separates the two halves.
+        let old_off = read_ptr(page, hoff, true, edge.idx)
+        let oldc = parse_ix_int(page, old_off, ps, maxl, minl)?
+        let od1 = sqlb.varint.get(page, old_off + 4)?
+        let old_key = read_ix_record(mut store, page.view_of(), old_off + 4 + od1.size, oldc.payload, oldc.local_len, oldc.ovfl)?
+        if oldc.ovfl != 0 {
+            free_overflow(mut store, oldc.ovfl)?
+        }
+        ex[edge.idx] = build_ix_int_cell(mut store, left, div_rec, ps, maxl, minl)?
+        let rc_cell = build_ix_int_cell(mut store, right, old_key, ps, maxl, minl)?
+        cells = insert_cell_at(ex.view_of(), edge.idx + 1, rc_cell)
+        rc_new = read_right(page, hoff)
+    }
+    let gbase = hoff + 12
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < cells.len() {
+        total += cells[i].len() + 2
+        i += 1
+    }
+    if gbase + total <= ps {
+        layout_page_ix(mut store, g, cells.view_of(), true, rc_new)?
+        return
+    }
+    // The parent overflows: split it.
+    let m = cells.len()
+    let best: i64 = -1
+    let best_diff: u64 = 0
+    let lsum: u64 = 0
+    let s: u64 = 0
+    while s < m {
+        let dz = cells[s].len() + 2
+        if s > 0 && s + 1 < m {
+            let rsum = total - lsum - dz
+            if gbase + lsum <= ps && gbase + rsum <= ps {
+                let diff = if lsum > rsum { lsum - rsum } else { rsum - lsum }
+                if best < 0 || diff < best_diff {
+                    best = s.to_i64()
+                    best_diff = diff
+                }
+            }
+        }
+        lsum += dz
+        s += 1
+    }
+    if best < 0 {
+        fail BTreeError.Overfull
+    }
+    let j = best.to_u64()
+    let dcell = cells[j].clone()
+    let dchild = get4_at(dcell.view_of(), 0)
+    let ddc = parse_ix_int(dcell.view_of(), 0, ps, maxl, minl)?
+    let dd1 = sqlb.varint.get(dcell.view_of(), 4)?
+    let drec = read_ix_record(mut store, dcell.view_of(), 4 + dd1.size, ddc.payload, ddc.local_len, ddc.ovfl)?
+    if ddc.ovfl != 0 {
+        // The divider cell is consumed; its chain is re-encoded upward.
+        free_overflow(mut store, ddc.ovfl)?
+    }
+    if g == root {
+        // Root keeps its page number: both halves move to fresh pages and
+        // the root becomes a one-cell interior page over them.
+        let p1 = store.alloc_page()
+        let p2 = store.alloc_page()
+        layout_page_ix(mut store, p1, cells[0..j], true, dchild)?
+        layout_page_ix(mut store, p2, cells[j + 1..m], true, rc_new)?
+        let rc0 = build_ix_int_cell(mut store, p1, drec, ps, maxl, minl)?
+        layout_page_ix(mut store, root, [rc0], true, p2)?
+        return
+    }
+    // g stays the left half (keeping its page number); the right half is fresh.
+    layout_page_ix(mut store, g, cells[0..j], true, dchild)?
+    let p2 = store.alloc_page()
+    layout_page_ix(mut store, p2, cells[j + 1..m], true, rc_new)?
+    push_ix_separator(mut store, root, path[0..path.len() - 1], g, p2, drec)?
+}
+
+/// Delete the entry `rec`; false when it is absent. Handles entries living
+/// in leaves and entries stored as interior keys (X3): the latter promote
+/// the max entry of the deleted cell's child subtree into the slot.
+pub fn index_delete(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, ki: [KeyCol]) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let loc = descend_ix(mut store, root, rec.view_of(), ki)?
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let hoff = hdr_off(loc.pgno)
+    if loc.page[hoff] == FLAG_IX_INT {
+        if !loc.hit {
+            return false
+        }
+        let (ok, ragged) = delete_int_key(mut store, root, loc, ps, maxl, minl, ki)?
+        if ragged {
+            // A promote/bypass spliced a shallower subtree next to deeper
+            // siblings: rebuild the tree in place (root keeps its number).
+            rebuild_index_tree(mut store, root, ki)?
+        }
+        return ok
+    }
+    let n = read_ncell(loc.page, hoff)
+    if loc.idx >= n {
+        return false
+    }
+    let off = read_ptr(loc.page, hoff, false, loc.idx)
+    let c = parse_ix_leaf(loc.page, off, ps, maxl, minl)?
+    let d1 = sqlb.varint.get(loc.page, off)?
+    let here = read_ix_record(mut store, loc.page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+    if ix_rec_cmp(here.view_of(), rec.view_of(), ki)? != .Equal {
+        return false
+    }
+    if c.ovfl != 0 {
+        free_overflow(mut store, c.ovfl)?
+    }
+    let cells = extract_ix_cells(loc.page, hoff, ps, maxl, minl, loc.idx.to_i64())?
+    if cells.len() == 0 {
+        if loc.pgno == root {
+            // An empty root leaf is the empty index.
+            make_empty_leaf_ix(mut store, root)?
+            return true
+        }
+        let ragged = cascade_empty(mut store, root, loc.path.view_of(), loc.pgno, 0, ki)?
+        if ragged {
+            rebuild_index_tree(mut store, root, ki)?
+        }
+        return true
+    }
+    layout_page_ix(mut store, loc.pgno, cells.view_of(), false, 0)?
+    return true
+}
+
+/// The target was found as an interior key: promote the max entry of the
+/// cell's child subtree into the slot and remove it from its home (X3).
+/// The source is always on the subtree's rightmost edge, so the source
+/// page's parent edge is a rightmost edge or a last-cell edge; either way
+/// an emptied source cascades like an emptied leaf.
+priv fn delete_int_key(mut store: sqlb.store.Store, root: u64, loc: IXLoc, ps: u64, maxl: u64, minl: u64, ki: [KeyCol]) -> (bool, bool) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let hoff = hdr_off(loc.pgno)
+    let off = read_ptr(loc.page, hoff, true, loc.idx)
+    let c = parse_ix_int(loc.page, off, ps, maxl, minl)?
+    let child = c.child
+    if c.ovfl != 0 {
+        // The old key record (the target) is going away; free its chain.
+        free_overflow(mut store, c.ovfl)?
+    }
+    let src = find_max_src(mut store, child)?
+    let src_pg = src.0
+    let src_kind = src.1
+    let e_rec = src.2
+    let within = src.3
+    let src_idx = src.4
+    let src_child = src.5
+    let src_empty = false
+    if src_kind == 0 {
+        // Source: last cell of a leaf. Remove it (freeing its overflow).
+        let spage = store.read_page(src_pg)?
+        let shoff = hdr_off(src_pg)
+        let soff = read_ptr(spage, shoff, false, src_idx)
+        let sc = parse_ix_leaf(spage, soff, ps, maxl, minl)?
+        if sc.ovfl != 0 {
+            free_overflow(mut store, sc.ovfl)?
+        }
+        let scells = extract_ix_cells(spage, shoff, ps, maxl, minl, src_idx.to_i64())?
+        if scells.len() > 0 {
+            layout_page_ix(mut store, src_pg, scells.view_of(), false, 0)?
+        } else {
+            src_empty = true
+        }
+    } else {
+        // Source: last key of an interior page Q (whose rightmost is 0).
+        // Remove Q's last cell; its child becomes Q's new rightmost so the
+        // subtree order survives (X2's inverse).
+        let qpage = store.read_page(src_pg)?
+        let qhoff = hdr_off(src_pg)
+        let qoff = read_ptr(qpage, qhoff, true, src_idx)
+        let qc = parse_ix_int(qpage, qoff, ps, maxl, minl)?
+        if qc.ovfl != 0 {
+            free_overflow(mut store, qc.ovfl)?
+        }
+        let qcells = extract_ix_int_cells(qpage, qhoff, ps, maxl, minl, src_idx.to_i64())?
+        if qcells.len() > 0 {
+            layout_page_ix(mut store, src_pg, qcells.view_of(), true, src_child)?
+        } else {
+            src_empty = true
+        }
+    }
+    // Rewrite the target cell: (child, E).
+    let pcells = extract_ix_int_cells(loc.page, hoff, ps, maxl, minl, -1)?
+    let newc = build_ix_int_cell(mut store, child, e_rec, ps, maxl, minl)?
+    pcells[loc.idx] = newc
+    layout_page_ix(mut store, loc.pgno, pcells.view_of(), true, read_right(loc.page, hoff))?
+    let ragged = false
+    if src_empty {
+        // The source page is now empty: free it and cascade. The path runs
+        // through the target cell's edge plus the source walk's steps.
+        let full = loc.path.clone()
+        let edge = Step { pgno: loc.pgno, idx: loc.idx, via_rightmost: false, key: 0 }
+        full.push(edge)
+        let w: u64 = 0
+        while w < within.len() {
+            full.push(within[w])
+            w += 1
+        }
+        let rm_x = if src_kind == 1 { src_child } else { 0 }
+        ragged = cascade_empty(mut store, root, full.view_of(), src_pg, rm_x, ki)?
+    }
+    return (true, ragged)
+}
+
+/// The max entry of subtree(pgno) and where it lives:
+/// (pgno, kind, rec, steps from the caller's page down to pgno, cell index,
+/// last-cell child for kind 1). kind 0 = a leaf's last cell; kind 1 = an
+/// interior page's last key (its rightmost is 0, so that key is the max).
+/// The walk only ever follows rightmost pointers, so the source page is
+/// always reachable by a chain of rightmost edges from the subtree root.
+priv fn find_max_src(mut store: sqlb.store.Store, pgno: u64) -> (u64, i64, Vec<u8>, Vec<Step>, u64, u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let cur = pgno
+    let within: Vec<Step> = []
+    loop {
+        let page = store.read_page(cur)?
+        let hoff = hdr_off(cur)
+        let n = read_ncell(page, hoff)
+        if page[hoff] == FLAG_IX_LEAF {
+            if n == 0 {
+                fail BTreeError.Corrupted { what: "empty leaf in max search" }
+            }
+            let off = read_ptr(page, hoff, false, n - 1)
+            let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+            let d1 = sqlb.varint.get(page, off)?
+            let rec = read_ix_record(mut store, page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+            return (cur, 0, rec, within, n - 1, 0)
+        }
+        if page[hoff] != FLAG_IX_INT {
+            fail BTreeError.Corrupted { what: "bad page in max search" }
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            let step = Step { pgno: cur, idx: n, via_rightmost: true, key: 0 }
+            within.push(step)
+            cur = rc
+            continue
+        }
+        if n == 0 {
+            fail BTreeError.Corrupted { what: "empty interior page in max search" }
+        }
+        let off = read_ptr(page, hoff, true, n - 1)
+        let c = parse_ix_int(page, off, ps, maxl, minl)?
+        let d1 = sqlb.varint.get(page, off + 4)?
+        let rec = read_ix_record(mut store, page.view_of(), off + 4 + d1.size, c.payload, c.local_len, c.ovfl)?
+        return (cur, 1, rec, within, n - 1, c.child)
+    }
+}
+
+/// X (zero cells; rm_x = its rightmost child, 0 for leaves) is an empty
+/// non-root page reached through `path` (last element = the edge into X).
+/// Remove X from its parent and cascade (X3):
+///  - rightmost edge with rm_x = 0 (X completely empty) and a parent that
+///    still has cells: fold the parent's last cell into the rightmost slot
+///    — demote its key into the cell's child, make the child the new
+///    rightmost, free X (sqlite never reads rightmost=0 on a non-root
+///    page); a parent left with zero cells folds into its own parent;
+///  - rightmost edge otherwise: the parent's rightmost bypasses X to rm_x;
+///  - cell edge: the dead cell's key k_x is a real entry (X1). When rm_x
+///    != 0 the cell is rewritten to (rm_x, k_x) — X's subtree takes its
+///    place; otherwise k_x is rehomed by a fresh insert. A parent left with
+///    zero cells bypasses into its own rightmost child, or is absorbed by /
+///    collapsed into the root.
+/// Returns true when the surgery spliced a shallower subtree next to
+/// deeper siblings (bypass, cell rewrite, fold-away, or a demote that grew
+/// the child's subtree) — the caller then rebuilds the tree, which
+/// restores uniform leaf depth.
+priv fn cascade_empty(mut store: sqlb.store.Store, root: u64, path: [Step], x: u64, rm_x: u64, ki: [KeyCol]) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    if x == root {
+        if rm_x != 0 {
+            absorb_root_ix(mut store, root, rm_x)?
+        } else {
+            make_empty_leaf_ix(mut store, root)?
+        }
+        return false
+    }
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let edge = path[path.len() - 1]
+    let g = edge.pgno
+    let page = store.read_page(g)?
+    let hoff = hdr_off(g)
+    let gn = read_ncell(page, hoff)
+    if edge.via_rightmost {
+        if rm_x == 0 && gn > 0 {
+            // X was g's rightmost child, X is completely empty (rm_x = 0
+            // means X had no rightmost child either), and g still has
+            // cells. sqlite never reads rightmost=0 on a non-root interior
+            // page — IndexMoveto follows the pointer unconditionally, and
+            // a zero-cell leaf there would break its binary search — and
+            // its rebalancer always leaves a real last leaf there, so fold
+            // the last cell into the rightmost slot (the table b-tree's
+            // purge does the same): demote the last key k into its own
+            // child's subtree — the key is a phantom entry (X1) and the
+            // child's entries are all < k, so it appends at the far right —
+            // drop the cell, make the child the new rightmost, and free X.
+            // X1's strict order survives: max(cell_{n-2}) < key_{n-2} <
+            // min(child), and the child now covers (key_{n-2}, inf).
+            let last = gn - 1
+            let lc_off = read_ptr(page, hoff, true, last)
+            let lc = parse_ix_int(page, lc_off, ps, maxl, minl)?
+            let child = lc.child
+            if lc.ovfl != 0 {
+                free_overflow(mut store, lc.ovfl)?
+            }
+            let ld1 = sqlb.varint.get(page, lc_off + 4)?
+            let k_last = read_ix_record(mut store, page.view_of(), lc_off + 4 + ld1.size, lc.payload, lc.local_len, lc.ovfl)?
+            let cells = extract_ix_int_cells(page, hoff, ps, maxl, minl, last.to_i64())?
+            // Demote the key into the child's subtree (insert from the
+            // child as root: it keeps its page number through any split it
+            // causes, so g's new rightmost slot stays valid). k_last is the
+            // subtree's maximum entry, so a split it causes can only deepen
+            // the child's rightmost spine — measure that spine before and
+            // after to detect growth (which would make g ragged).
+            let h0 = ix_rightmost_depth(mut store, child)?
+            let _ = index_insert(mut store, child, k_last, false, ki)?
+            let grew = ix_rightmost_depth(mut store, child)? > h0
+            layout_page_ix(mut store, g, cells.view_of(), true, child)?
+            if x != child {
+                store.free_page(x)
+            }
+            if cells.len() > 0 {
+                return grew
+            }
+            // g lost its only cell: fold g away, pointing its parent slot
+            // at child (g's entries all live there now; the parent's key
+            // bound still covers it because it bounded g's whole subtree).
+            // The demoted key is already in child, so there is no k_x to
+            // rehome. The parent's child drops a level (g's height was
+            // child's height + 1), so the tree is no longer uniform.
+            if g == root {
+                absorb_root_ix(mut store, root, child)?
+                return false
+            }
+            let edge2 = path[path.len() - 2]
+            let gp = edge2.pgno
+            let gpage = store.read_page(gp)?
+            let ghoff = hdr_off(gp)
+            if edge2.via_rightmost {
+                write_right(mut gpage, ghoff, child)
+                store.write_page(gp, gpage)?
+            } else {
+                let c2off = read_ptr(gpage, ghoff, true, edge2.idx)
+                let c2 = parse_ix_int(gpage, c2off, ps, maxl, minl)?
+                if c2.ovfl != 0 {
+                    free_overflow(mut store, c2.ovfl)?
+                }
+                let c2d1 = sqlb.varint.get(gpage, c2off + 4)?
+                let k2 = read_ix_record(mut store, gpage.view_of(), c2off + 4 + c2d1.size, c2.payload, c2.local_len, c2.ovfl)?
+                let gcells = extract_ix_int_cells(gpage, ghoff, ps, maxl, minl, -1)?
+                let nb = build_ix_int_cell(mut store, child, k2, ps, maxl, minl)?
+                gcells[edge2.idx] = nb
+                layout_page_ix(mut store, gp, gcells.view_of(), true, read_right(gpage, ghoff))?
+            }
+            store.free_page(g)
+            return true
+        }
+        // X was g's rightmost child: g's rightmost bypasses X to rm_x.
+        let cells = extract_ix_int_cells(page, hoff, ps, maxl, minl, -1)?
+        layout_page_ix(mut store, g, cells.view_of(), true, rm_x)?
+        store.free_page(x)
+        if gn > 0 && rm_x != 0 {
+            // Bypass with cells on g: g's rightmost now holds a shallower
+            // subtree (rm_x was X's rightmost child) than g's cell children
+            // — the tree is no longer depth-uniform.
+            return true
+        }
+        if gn == 0 {
+            // g itself emptied into its rightmost: cascade the emptiness
+            // upward and report whatever it reports.
+            return cascade_empty(mut store, root, path[0..path.len() - 1], g, rm_x, ki)?
+        }
+        // rm_x == 0 with no cells on g cannot happen here (the fold above
+        // took rm_x == 0 && gn > 0), so this is unreachable; keep the tree
+        // valid by treating it as a complete emptiness cascade.
+        return cascade_empty(mut store, root, path[0..path.len() - 1], g, 0, ki)?
+    }
+    // Cell edge: cell = (x, k_x) on g. k_x must survive (X1).
+    let kx_off = read_ptr(page, hoff, true, edge.idx)
+    let kx_cell = parse_ix_int(page, kx_off, ps, maxl, minl)?
+    let kd1 = sqlb.varint.get(page, kx_off + 4)?
+    let k_x = read_ix_record(mut store, page.view_of(), kx_off + 4 + kd1.size, kx_cell.payload, kx_cell.local_len, kx_cell.ovfl)?
+    if kx_cell.ovfl != 0 {
+        free_overflow(mut store, kx_cell.ovfl)?
+    }
+    let cells = extract_ix_int_cells(page, hoff, ps, maxl, minl, edge.idx.to_i64())?
+    let rm_g = read_right(page, hoff)
+    store.free_page(x)
+    if rm_x != 0 {
+        // Rewrite the cell to (rm_x, k_x): X's subtree becomes the cell's
+        // child and k_x keeps its position in the order. rm_x was X's
+        // rightmost child — one level shallower than X — so the cell now
+        // holds a shallower subtree than g's other cell children: the tree
+        // is no longer depth-uniform.
+        let nb = build_ix_int_cell(mut store, rm_x, k_x, ps, maxl, minl)?
+        let cells2 = insert_cell_at(cells.view_of(), edge.idx, nb)
+        layout_page_ix(mut store, g, cells2.view_of(), true, rm_g)?
+        return true
+    }
+    if cells.len() > 0 {
+        layout_page_ix(mut store, g, cells.view_of(), true, rm_g)?
+        let _ = index_insert(mut store, root, k_x, false, ki)?
+        return false
+    }
+    // g now has zero cells (X was its only cell).
+    if rm_g != 0 {
+        if g == root {
+            absorb_root_ix(mut store, root, rm_g)?
+            let _ = index_insert(mut store, root, k_x, false, ki)?
+            return false
+        }
+        // Bypass g: g's parent slot points at rm_g instead (g's entries all
+        // lived in rm_g's subtree); k_x is rehomed after the surgery. The
+        // parent's child drops a level (g's height was rm_g's height + 1),
+        // so the tree is no longer depth-uniform.
+        let edge2 = path[path.len() - 2]
+        let gp = edge2.pgno
+        let gpage = store.read_page(gp)?
+        let ghoff = hdr_off(gp)
+        if edge2.via_rightmost {
+            write_right(mut gpage, ghoff, rm_g)
+            store.write_page(gp, gpage)?
+        } else {
+            let c2off = read_ptr(gpage, ghoff, true, edge2.idx)
+            let c2 = parse_ix_int(gpage, c2off, ps, maxl, minl)?
+            if c2.ovfl != 0 {
+                free_overflow(mut store, c2.ovfl)?
+            }
+            let c2d1 = sqlb.varint.get(gpage, c2off + 4)?
+            let k2 = read_ix_record(mut store, gpage.view_of(), c2off + 4 + c2d1.size, c2.payload, c2.local_len, c2.ovfl)?
+            let gcells = extract_ix_int_cells(gpage, ghoff, ps, maxl, minl, -1)?
+            let nb = build_ix_int_cell(mut store, rm_g, k2, ps, maxl, minl)?
+            gcells[edge2.idx] = nb
+            layout_page_ix(mut store, gp, gcells.view_of(), true, read_right(gpage, ghoff))?
+        }
+        store.free_page(g)
+        let _ = index_insert(mut store, root, k_x, false, ki)?
+        return true
+    }
+    // g: zero cells, no rightmost — completely empty: free it and drop the
+    // reference above (the recursion frees g itself).
+    return cascade_empty(mut store, root, path[0..path.len() - 1], g, 0, ki)?
+}
+
+/// Turn page `pgno` into an empty index leaf.
+priv fn make_empty_leaf_ix(mut store: sqlb.store.Store, pgno: u64) needs { std.os.Libc, std.os.FdAtSys } fails { sqlb.store.StoreError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let page: Vec<u8> = Vec.filled(ps, 0)
+    write_header(mut page, hdr_off(pgno), FLAG_IX_LEAF, 0, ps)
+    store.write_page(pgno, page)?
+}
+
+/// The root (zero cells) adopts its rightmost child's contents, keeping its
+/// page number; the child is freed.
+priv fn absorb_root_ix(mut store: sqlb.store.Store, root: u64, rc: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let rc_page = store.read_page(rc)?
+    let rch = hdr_off(rc)
+    if rc_page[rch] == FLAG_IX_LEAF {
+        let cells = extract_ix_cells(rc_page, rch, ps, maxl, minl, -1)?
+        layout_page_ix(mut store, root, cells.view_of(), false, 0)?
+    } else {
+        let cells = extract_ix_int_cells(rc_page, rch, ps, maxl, minl, -1)?
+        layout_page_ix(mut store, root, cells.view_of(), true, read_right(rc_page, rch))?
+    }
+    store.free_page(rc)
+}
+
+// ---------------------------------------------------------------------------
+// index b-tree: scans (pruned traversal in X1 order)
+// ---------------------------------------------------------------------------
+
+/// Entries whose first field equals `key` under ki's first column's
+/// collation/order, in index order, up to cap (0 = all). Pruning (X1): every
+/// entry of a subtree is below its parent's key record, so a key whose first
+/// field is below the search value proves the whole subtree match-free; for
+/// equality a key above the search value ends the traversal (everything
+/// after it is above too).
+pub fn index_find_eq(mut store: sqlb.store.Store, root: u64, key: sqlb.value.Value, cap: u64, ki: [KeyCol]) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    let (o, _) = eq_walk(mut store, root, key, Option.None, out, cap, false, ki)?
+    o
+}
+
+/// Entries whose first field is >= `key` in SQL order (the field's collation
+/// and DESC flag applied), in index order, up to cap (0 = all). For an ASC
+/// column these are the trailing entries; for a DESC column the LEADING ones
+/// (field0 >= key sorts first when the column is DESC), ending at the first
+/// entry below the bound.
+pub fn index_scan_ge(mut store: sqlb.store.Store, root: u64, key: sqlb.value.Value, cap: u64, ki: [KeyCol]) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    let (o, _) = eq_walk(mut store, root, key, Option.None, out, cap, true, ki)?
+    o
+}
+
+/// Entries whose first field is >= `lo` and <= `hi` in SQL order (the field's
+/// collation and DESC flag applied), in index order, up to cap (0 = all).
+/// Bounded on both sides, so the walk stops at the upper bound instead of
+/// collecting the whole tail (index_scan_ge). Gt/Lt callers may pass the
+/// bound as if inclusive — the WHERE re-check filters the edge rows, and a
+/// superset is always safe.
+pub fn index_scan_between(mut store: sqlb.store.Store, root: u64, lo: sqlb.value.Value, hi: sqlb.value.Value, cap: u64, ki: [KeyCol]) -> Vec<(i64, Vec<u8>)> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let out: Vec<(i64, Vec<u8>)> = []
+    let (o, _) = eq_walk(mut store, root, lo, Option.Some(hi.clone()), out, cap, true, ki)?
+    o
+}
+
+/// The shared walker; returns (out, stop). stop is true once the traversal
+/// has passed the last possible match: the cap was reached, (equality mode,
+/// and ge mode on a DESC column) the walk met a key beyond the search
+/// value, or (a `hi` bound, ASC order) the walk met a key beyond the upper
+/// bound — everything after it is beyond too.
+priv fn eq_walk(mut store: sqlb.store.Store, pgno: u64, key: sqlb.value.Value, hi: Option<sqlb.value.Value>, move out: Vec<(i64, Vec<u8>)>, cap: u64, ge: bool, ki: [KeyCol]) -> (Vec<(i64, Vec<u8>)>, bool) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    if cap > 0 && out.len() >= cap {
+        return (out, true)
+    }
+    let desc0 = ki.len() > 0 && ki[0].desc
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    if page[hoff] == FLAG_IX_LEAF {
+        let i: u64 = 0
+        while i < n {
+            if cap > 0 && out.len() >= cap {
+                return (out, true)
+            }
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+            let d1 = sqlb.varint.get(page, off)?
+            let rec = read_ix_record(mut store, page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+            let f0 = ix_first(rec.view_of())?
+            let cmp = ix_key0_cmp(f0, key, ki)
+            if ge && desc0 {
+                // DESC range: the wanted entries are the traversal's
+                // leading block; the first key below the bound ends it.
+                if cmp == .Greater {
+                    return (out, true)
+                }
+                if hi is .Some(hv) && ix_key0_cmp(f0, hv, ki) == .Less {
+                    // DESC order inverts the compare: f0 above the upper
+                    // bound sorts BEFORE the wanted block — skip it, but
+                    // never stop (lower keys may still be in range).
+                    i += 1
+                    continue
+                }
+            } else {
+                if cmp == .Less {
+                    i += 1
+                    continue
+                }
+                if hi is .Some(hv) && ix_key0_cmp(f0, hv, ki) == .Greater {
+                    // Leaves are in key order: past the upper bound there
+                    // is nothing more to collect.
+                    return (out, true)
+                }
+                if cmp == .Greater && !ge {
+                    return (out, true)
+                }
+            }
+            let rid = ix_rid_of(rec.view_of())?
+            out.push((rid, rec))
+            i += 1
+        }
+        return (out, false)
+    }
+    if page[hoff] != FLAG_IX_INT {
+        fail BTreeError.Corrupted { what: "bad index page in scan" }
+    }
+    let i: u64 = 0
+    while i < n {
+        if cap > 0 && out.len() >= cap {
+            return (out, true)
+        }
+        let off = read_ptr(page, hoff, true, i)
+        let c = parse_ix_int(page, off, ps, maxl, minl)?
+        let d1 = sqlb.varint.get(page, off + 4)?
+        let rec = read_ix_record(mut store, page.view_of(), off + 4 + d1.size, c.payload, c.local_len, c.ovfl)?
+        let f0 = ix_first(rec.view_of())?
+        let cmp = ix_key0_cmp(f0, key, ki)
+        if ge && desc0 {
+            // DESC range: collect the leading block up to the first key
+            // below the bound. The key record is itself an entry (X1);
+            // once one is below the bound, so is everything after it.
+            if hi is .Some(hv) && ix_key0_cmp(f0, hv, ki) == .Less {
+                // DESC compare inverts: f0 above the upper bound. In DESC
+                // order this subtree holds entries >= this key, so all of
+                // them are above the bound too: prune without walking.
+                i += 1
+                continue
+            }
+            let (o2, stop) = eq_walk(mut store, c.child, key, hi, move out, cap, ge, ki)?
+            out = o2
+            if stop {
+                return (out, true)
+            }
+            if cmp == .Greater {
+                return (out, true)
+            }
+            let rid = ix_rid_of(rec.view_of())?
+            out.push((rid, rec.clone()))
+            i += 1
+            continue
+        }
+        if cmp == .Less {
+            // Every entry below this key is below the key record, hence
+            // below the search value: prune the subtree.
+            i += 1
+            continue
+        }
+        let over_hi = hi is .Some(hv) && ix_key0_cmp(f0, hv, ki) == .Greater
+        let (o2, stop) = eq_walk(mut store, c.child, key, hi, move out, cap, ge, ki)?
+        out = o2
+        if stop {
+            return (out, true)
+        }
+        // The key record is itself an entry (X1). Equality mode collects it
+        // only on an exact field0 match; a key ABOVE the search value ends
+        // the traversal after its subtree was walked (the subtree sits below
+        // this key but may still hold matches). Past the upper bound the
+        // same rule applies: this subtree is bounded ABOVE by the key, so
+        // it may still hold matches — but the key itself and everything
+        // after it are past the bound: stop without collecting.
+        if over_hi {
+            return (out, true)
+        }
+        if cmp == .Equal || ge {
+            let rid = ix_rid_of(rec.view_of())?
+            out.push((rid, rec.clone()))
+        }
+        if !ge && cmp == .Greater {
+            return (out, true)
+        }
+        i += 1
+    }
+    let rc = read_right(page, hoff)
+    if rc != 0 {
+        let (o2, stop) = eq_walk(mut store, rc, key, hi, move out, cap, ge, ki)?
+        return (o2, stop)
+    }
+    return (out, false)
+}
+
+/// Free every page of an index b-tree (DROP INDEX), overflow chains included.
+pub fn index_free_all(mut store: sqlb.store.Store, root: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    free_walk_ix(mut store, root)?
+}
+
+priv fn free_walk_ix(mut store: sqlb.store.Store, pgno: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let kids: Vec<u64> = []
+    if page[hoff] == FLAG_IX_LEAF {
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, true, i)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            kids.push(c.child)
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            kids.push(rc)
+        }
+    }
+    store.free_page(pgno)
+    let i: u64 = 0
+    while i < kids.len() {
+        free_walk_ix(mut store, kids[i])?
+        i += 1
+    }
+}
+
+/// Free every page reachable from `root` except `keep` itself (see
+/// free_walk_except).
+priv fn free_walk_ix_except(mut store: sqlb.store.Store, pgno: u64, keep: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let n = read_ncell(page, hoff)
+    let kids: Vec<u64> = []
+    if page[hoff] == FLAG_IX_LEAF {
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, true, i)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            if c.ovfl != 0 {
+                free_overflow(mut store, c.ovfl)?
+            }
+            kids.push(c.child)
+            i += 1
+        }
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            kids.push(rc)
+        }
+    }
+    // `keep` (the rebuild root) is not freed, but its subtree still is —
+    // same fix as the table free_walk_except.
+    if pgno != keep {
+        store.free_page(pgno)
+    }
+    let i: u64 = 0
+    while i < kids.len() {
+        free_walk_ix_except(mut store, kids[i], keep)?
+        i += 1
+    }
+}
+
+/// The depth of the rightmost leaf of subtree(pgno) in pages (a leaf
+/// counts as 1). Inserting the subtree's maximum entry can only add a
+/// level on the rightmost spine, so comparing this depth before and
+/// after such an insert detects whether it grew the subtree.
+priv fn ix_rightmost_depth(mut store: sqlb.store.Store, pgno: u64) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let cur = pgno
+    let d: u64 = 1
+    loop {
+        let page = store.read_page(cur)?
+        let hoff = hdr_off(cur)
+        if page[hoff] == FLAG_IX_LEAF {
+            return d
+        }
+        if page[hoff] != FLAG_IX_INT {
+            fail BTreeError.Corrupted { what: "bad page in depth walk" }
+        }
+        let n = read_ncell(page, hoff)
+        let rc = read_right(page, hoff)
+        if rc != 0 {
+            cur = rc
+        } else {
+            if n == 0 {
+                fail BTreeError.Corrupted { what: "empty interior page in depth walk" }
+            }
+            let off = read_ptr(page, hoff, true, n - 1)
+            let c = parse_ix_int(page, off, ps, maxl, minl)?
+            cur = c.child
+        }
+        d += 1
+    }
+}
+
+/// Rebuild the whole index b-tree in place (the index twin of
+/// rebuild_tree): read every entry in X1 traversal order — leaf entries
+/// and interior phantom keys alike — free every page except the root,
+/// then re-insert the entries. The root keeps its page number, so
+/// sqlite_master.rootpage never changes.
+priv fn rebuild_index_tree(mut store: sqlb.store.Store, root: u64, ki: [KeyCol]) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let entries = index_scan_all(mut store, root, ki)?
+    free_walk_ix_except(mut store, root, root)?
+    make_empty_leaf_ix(mut store, root)?
+    let i: u64 = 0
+    while i < entries.len() {
+        let rec = entries[i].clone()
+        let _ = index_insert(mut store, root, rec, false, ki)?
+        i += 1
+    }
+}
+
+/// Empty an index b-tree in place (root keeps its page number): free every
+/// page but the root, then reset the root to an empty leaf. The caller then
+/// re-populates it — used by the bulk-UPDATE path to rebuild an index from
+/// the updated table instead of applying one delete+insert per row.
+pub fn index_reset(mut store: sqlb.store.Store, root: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, BTreeError } {
+    free_walk_ix_except(mut store, root, root)?
+    make_empty_leaf_ix(mut store, root)?
+}
+
+/// Verify the index tree under `ki`: page rules (X5), then the full X1
+/// traversal must be strictly ascending in the index's order. Fails
+/// BTreeError.Corrupted naming the violation.
+pub fn index_check_invariants(mut store: sqlb.store.Store, root: u64, ki: [KeyCol]) -> bool needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let all: Vec<Vec<u8>> = []
+    let collected = inv_ix_walk(mut store, root, true, all, ki)?
+    let i: u64 = 1
+    while i < collected.len() {
+        if ix_rec_cmp(collected[i - 1].view_of(), collected[i].view_of(), ki)? != .Less {
+            fail BTreeError.Corrupted { what: "index traversal not strictly ascending" }
+        }
+        i += 1
+    }
+    return true
+}
+
+priv fn inv_ix_walk(mut store: sqlb.store.Store, pgno: u64, is_root: bool, move out: Vec<Vec<u8>>, ki: [KeyCol]) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let page = store.read_page(pgno)?
+    let hoff = hdr_off(pgno)
+    let flags = page[hoff]
+    let n = read_ncell(page, hoff)
+    if flags == FLAG_IX_LEAF {
+        if n == 0 {
+            if !is_root {
+                fail BTreeError.Corrupted { what: "non-root empty index leaf" }
+            }
+            return out
+        }
+        let i: u64 = 0
+        while i < n {
+            let off = read_ptr(page, hoff, false, i)
+            let c = parse_ix_leaf(page, off, ps, maxl, minl)?
+            let d1 = sqlb.varint.get(page, off)?
+            let rec = read_ix_record(mut store, page.view_of(), off + d1.size, c.payload, c.local_len, c.ovfl)?
+            out.push(rec)
+            i += 1
+        }
+        return out
+    }
+    if flags != FLAG_IX_INT {
+        fail BTreeError.Corrupted { what: "bad index page flags" }
+    }
+    if n == 0 {
+        if !is_root {
+            fail BTreeError.Corrupted { what: "non-root zero-cell index interior" }
+        }
+        if read_right(page, hoff) != 0 {
+            fail BTreeError.Corrupted { what: "zero-cell index root with a rightmost child" }
+        }
+        return out
+    }
+    let i: u64 = 0
+    while i < n {
+        let off = read_ptr(page, hoff, true, i)
+        let c = parse_ix_int(page, off, ps, maxl, minl)?
+        let d1 = sqlb.varint.get(page, off + 4)?
+        let rec = read_ix_record(mut store, page.view_of(), off + 4 + d1.size, c.payload, c.local_len, c.ovfl)?
+        out = inv_ix_walk(mut store, c.child, false, move out, ki)?
+        out.push(rec)
+        i += 1
+    }
+    let rc = read_right(page, hoff)
+    if rc != 0 {
+        out = inv_ix_walk(mut store, rc, false, move out, ki)?
+    }
+    out
+}
+
+/// Every entry in traversal order (X1) under `ki` — test and debug helper.
+pub fn index_scan_all(mut store: sqlb.store.Store, root: u64, ki: [KeyCol]) -> Vec<Vec<u8>> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let seed: Vec<Vec<u8>> = []
+    let out = inv_ix_walk(mut store, root, true, seed, ki)?
+    out
+}

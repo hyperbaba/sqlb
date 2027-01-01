@@ -1,0 +1,195 @@
+namespace sqlb.db
+
+// The database facade: one open file, one schema cache, one statement
+// entry point. Mirrors sqlite3.c's connection handling at the level the
+// shell needs:
+//   - open: load the schema from the file (creating the page-1 master
+//     tree if the file is new);
+//   - run/run_script: parse statements, execute them, reload the schema
+//     when its cookie changed (CREATE/DROP bump it), and commit when the
+//     store is not in an explicit transaction (autocommit);
+//   - BEGIN/COMMIT/ROLLBACK pass straight through to the store's page-cache
+//     transaction; the schema reload after ROLLBACK picks up the cookie
+//     change the rollback restored.
+//
+// v1 keeps a full schema copy per Db (SQLite reloads on demand); the
+// statement executor is the scan-and-filter layer in exec.blood.
+
+pub struct Db {
+    store: sqlb.store.Store
+    schema: sqlb.schema.Schema
+}
+
+pub fn Db.open(path: str) -> Db needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError } {
+    let store = sqlb.store.Store.open(path)?
+    let schema = sqlb.schema.load(mut store)?
+    return Db { store: store, schema: schema }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    sqlb.store.Store.close(move db.store)?
+}
+
+// ---------------------------------------------------------------------------
+// statement splitting
+// ---------------------------------------------------------------------------
+
+/// The splitter's scan: returns the statement chunks plus the scanner's
+/// final state (0 normal, 1 single-quote, 2 double-quote, 3 bracket,
+/// 4 line comment, 5 block comment) and how many top-level ';' terminated
+/// a statement. The REPL uses this to know when the user's input is a
+/// complete statement.
+priv fn scan_sql(sql: str) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    let bytes = std.bytes.of_str(sql)
+    let cur = std.bytes.Bytes.new()
+    // 0 normal, 1 single-quote, 2 double-quote, 3 bracket,
+    // 4 line comment, 5 block comment.
+    let state: u64 = 0
+    let terminated: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if state == 0 {
+            if c == 39 {
+                state = 1
+                cur.push_byte(c)
+            } else if c == 34 {
+                state = 2
+                cur.push_byte(c)
+            } else if c == 91 {
+                state = 3
+                cur.push_byte(c)
+            } else if c == 45 && i + 1 < bytes.len() && bytes[i + 1] == 45 {
+                state = 4
+                i += 1
+            } else if c == 47 && i + 1 < bytes.len() && bytes[i + 1] == 42 {
+                state = 5
+                i += 1
+            } else if c == 59 {
+                let s = cur.into_str_lossy()
+                if !s.trim().is_empty() {
+                    out.push(s.trim())
+                }
+                cur = std.bytes.Bytes.new()
+                terminated += 1
+            } else {
+                cur.push_byte(c)
+            }
+        } else if state == 1 || state == 2 {
+            cur.push_byte(c)
+            let q = if state == 1 { 39 } else { 34 }
+            if c == q {
+                if i + 1 < bytes.len() && bytes[i + 1] == q {
+                    // A doubled quote stays inside the literal.
+                    cur.push_byte(q)
+                    i += 1
+                } else {
+                    state = 0
+                }
+            }
+        } else if state == 3 {
+            cur.push_byte(c)
+            if c == 93 {
+                state = 0
+            }
+        } else if state == 4 {
+            // Comments are dropped; a newline still separates tokens.
+            if c == 10 {
+                state = 0
+                cur.push_byte(10)
+            }
+        } else {
+            if c == 42 && i + 1 < bytes.len() && bytes[i + 1] == 47 {
+                i += 1
+                state = 0
+            }
+        }
+        i += 1
+    }
+    let s = cur.into_str_lossy()
+    if !s.trim().is_empty() {
+        out.push(s.trim())
+    }
+    return (out, state, terminated)
+}
+
+/// Split SQL text into individual statements at top-level semicolons,
+/// skipping `--` and /* */ comments. Quote states ('...', "...", [...],
+/// including doubled escapes) keep semicolons inside literals. The result
+/// carries no trailing ';' — each chunk is exactly one statement's text,
+/// which is what CREATE TABLE stores verbatim in sqlite_master.
+pub fn split_statements(sql: str) -> Vec<str> {
+    let (out, _, _) = scan_sql(sql)
+    return out
+}
+
+/// True when the accumulated text is a complete statement worth running:
+/// at least one top-level ';' has been seen and the scanner is not inside
+/// a quote or an unterminated comment. A trailing `--` comment is fine.
+pub fn stmt_complete(sql: str) -> bool {
+    let (_, state, terminated) = scan_sql(sql)
+    return terminated >= 1 && (state == 0 || state == 4)
+}
+
+// ---------------------------------------------------------------------------
+// running statements
+// ---------------------------------------------------------------------------
+
+priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    // Transaction control first: it never touches the schema.
+    if stmt is .Begin {
+        sqlb.store.Store.begin(mut db.store)
+        return sqlb.exec.StmtResult.Done
+    }
+    if stmt is .Commit {
+        if !sqlb.store.Store.in_transaction(db.store) {
+            fail sqlb.exec.ExecError.NoTransaction
+        }
+        sqlb.store.Store.commit(mut db.store)?
+        return sqlb.exec.StmtResult.Done
+    }
+    if stmt is .Rollback {
+        if !sqlb.store.Store.in_transaction(db.store) {
+            fail sqlb.exec.ExecError.NoTransaction
+        }
+        sqlb.store.Store.rollback(mut db.store)
+        // The rollback restored the on-disk cookie; pick the schema back up.
+        db.schema = sqlb.schema.reload(mut db.store, db.schema.clone())?
+        return sqlb.exec.StmtResult.Done
+    }
+    let (schema, result) = sqlb.exec.execute(mut db.store, db.schema.clone(), stmt, sql)?
+    // CREATE/DROP bump the schema cookie; reload picks that up (and any
+    // rootpage change a foreign writer made).
+    db.schema = sqlb.schema.reload(mut db.store, schema)?
+    if !sqlb.store.Store.in_transaction(db.store) {
+        sqlb.store.Store.commit(mut db.store)?
+    }
+    return result
+}
+
+/// Run exactly one statement.
+pub fn Db.run(mut db: Db, sql: str) -> sqlb.exec.StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    let stmts = sqlb.parser.parse_sql(sql)?
+    if stmts.len() == 0 {
+        return sqlb.exec.StmtResult.Done
+    }
+    if stmts.len() > 1 {
+        fail sqlb.exec.ExecError.Unsupported { what: "run() takes one statement; use run_script" }
+    }
+    return run_stmt(mut db, stmts[0], sql)?
+}
+
+/// Run a whole script: split at top-level semicolons, run each statement
+/// in order, and collect the results. Each statement keeps its own text,
+/// so CREATE TABLE stores exactly what was typed.
+pub fn Db.run_script(mut db: Db, sql: str) -> Vec<sqlb.exec.StmtResult> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    let chunks = split_statements(sql)
+    let out: Vec<sqlb.exec.StmtResult> = []
+    let i: u64 = 0
+    while i < chunks.len() {
+        out.push(db.run(chunks[i])?)
+        i += 1
+    }
+    return out
+}

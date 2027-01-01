@@ -1,0 +1,112 @@
+namespace sqlb.varint
+
+// SQLite variable-length integer codec, reimplemented from
+// sqlite3PutVarint / sqlite3GetVarint (vendor/sqlite-src-3500000/src/util.c)
+// and the format spec in src/btreeInt.h.
+//
+// Every byte carries 7 data bits; the MSB is a continuation bit and groups
+// are stored most-significant first. Values >= 2^56 use a special 9-byte
+// form: eight 7-bit groups (each with its continuation bit set), then a
+// final byte holding the low 8 bits.
+//
+// Decoders accept non-canonical encodings exactly like SQLite does
+// (0x80 0x7f decodes to 0x7f in two bytes); only a buffer that ends
+// mid-varint is an error.
+
+@derive(Copy, Show)
+pub enum VarintError {
+    Truncated
+}
+
+/// The decoded pair: value and encoded length in bytes.
+@derive(Copy)
+pub struct Decoded {
+    pub value: u64
+    pub size: u64
+}
+
+/// Number of bytes `put_into` writes for `v` (mirrors sqlite3VarintLen).
+pub fn len(v: u64) -> u64 {
+    if v <= 0x7f {
+        return 1
+    }
+    if v <= 0x3fff {
+        return 2
+    }
+    if v & 0xff00000000000000 != 0 {
+        return 9
+    }
+    let n: u64 = 0
+    let w = v
+    while w != 0 {
+        n += 1
+        w >>= 7
+    }
+    n
+}
+
+/// Append the encoding of `v` to `out`; returns the number of bytes written.
+pub fn put_into(v: u64, mut out: std.bytes.Bytes) -> u64 {
+    if v <= 0x7f {
+        out.push_byte(v.to_u8())
+        return 1
+    }
+    if v <= 0x3fff {
+        out.push_byte((((v >> 7) & 0x7f) | 0x80).to_u8())
+        out.push_byte((v & 0x7f).to_u8())
+        return 2
+    }
+    if v & 0xff00000000000000 != 0 {
+        // Special 9-byte form: eight continuation-marked 7-bit groups,
+        // most significant first, then the full low byte.
+        let i: u64 = 0
+        while i < 8 {
+            let shift = (7 - i) * 7
+            out.push_byte((((v >> (shift + 8)) & 0x7f) | 0x80).to_u8())
+            i += 1
+        }
+        out.push_byte((v & 0xff).to_u8())
+        return 9
+    }
+    // Standard big-endian LEB128: every byte but the last keeps the
+    // continuation bit set.
+    let n = len(v)
+    let i: u64 = 0
+    while i < n {
+        let shift = (n - 1 - i) * 7
+        let g = ((v >> shift) & 0x7f).to_u8()
+        if i + 1 < n {
+            out.push_byte(g | 0x80)
+        } else {
+            out.push_byte(g)
+        }
+        i += 1
+    }
+    n
+}
+
+/// Decode the varint at `buf[off..]` (mirrors sqlite3GetVarint).
+pub fn get(buf: [u8], off: u64) -> Decoded fails { VarintError } {
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if off + i >= buf.len() {
+            fail .Truncated
+        }
+        let b = buf[off + i]
+        if i == 8 {
+            // Ninth byte: full 8 bits, never a continuation.
+            return Decoded { value: (v << 8) | b.to_u64(), size: 9 }
+        }
+        let g = (b & 0x7f).to_u64()
+        if i == 0 {
+            v = g
+        } else {
+            v = (v << 7) | g
+        }
+        if b < 0x80 {
+            return Decoded { value: v, size: i + 1 }
+        }
+        i += 1
+    }
+}

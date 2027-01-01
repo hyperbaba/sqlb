@@ -1,0 +1,947 @@
+namespace sqlb.value
+
+// The SQL data model: values, type affinity, comparison and text rendering.
+//
+// Mirrors SQLite's Mem cells (src/vdbeInt.h flags), applyAffinity /
+// applyNumericAffinity / alsoAnInt (src/vdbe.c), sqlite3AffinityType
+// (src/build.c), the "%!.15g" float renderer behind CAST and TEXT-affinity
+// stringification (src/vdbemem.c vdbeMemRenderNum), and OP_RealAffinity —
+// the read-side rule that REAL-affinity columns hand stored integers back
+// as reals.
+//
+// Where SQLite's Mem is a bag of flag bits with combinations "handled by
+// convention", Value is a closed enum: invalid states cannot be constructed.
+// The MEM_IntReal trick (an integer that reports and prints as a real) needs
+// no variant: on write, REAL affinity folds out-of-range integers into Real
+// before the record codec sees them, and on read, apply_read_affinity turns
+// stored integers back into reals — the two observable effects of IntReal.
+
+@derive(Eq, Show)
+pub enum Value {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// The name typeof() reports for a value (src/func.c typeofFunc).
+pub fn type_name(v: Value) -> str {
+    match v {
+        .Null => "null"
+        .Int(_) => "integer"
+        .Real(_) => "real"
+        .Text(_) => "text"
+        .Blob(_) => "blob"
+    }
+}
+
+/// Column type affinity (SQLITE_AFF_* in src/sqliteInt.h). `None` is
+/// SQLite's BLOB affinity: values are stored untouched.
+@derive(Eq, Copy)
+pub enum Affinity {
+    None
+    Text
+    Numeric
+    Integer
+    Real
+}
+
+/// Map a declared column type to its affinity, exactly like
+/// sqlite3AffinityType (src/build.c): an empty type means no affinity;
+/// otherwise the name is scanned case-insensitively — a trailing "int"
+/// (anywhere) wins outright, CHAR/CLOB/TEXT set TEXT, BLOB sets none only
+/// while still numeric, REAL/FLOA/DOUB set REAL only while still NUMERIC.
+pub fn affinity_of(declared: str) -> Affinity {
+    let lower = std.text.ascii_lower_str(declared)
+    if lower.is_empty() {
+        // A column with no declared type gets no affinity at all.
+        return Affinity.None
+    }
+    if lower.contains("int") {
+        return Affinity.Integer
+    }
+    let aff = Affinity.Numeric
+    let n = lower.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let w = lower[i..i + 4]
+        if w == "char" || w == "clob" || w == "text" {
+            aff = Affinity.Text
+        } else if w == "blob" {
+            if aff == Affinity.Numeric || aff == Affinity.Real {
+                aff = Affinity.None
+            }
+        } else if w == "real" || w == "floa" || w == "doub" {
+            if aff == Affinity.Numeric {
+                aff = Affinity.Real
+            }
+        }
+        i += 1
+    }
+    aff
+}
+
+// ---------------------------------------------------------------------------
+// Number parsing (the grammar behind sqlite3AtoF / sqlite3Atoi64).
+//
+// Affinity conversion requires the *whole* string to be consumed (trailing
+// spaces allowed); CAST accepts a numeric *prefix* ('12abc' casts to 12).
+// Neither grammar knows inf/nan words: CAST('inf' AS REAL) is 0.0 in the
+// reference implementation.
+// ---------------------------------------------------------------------------
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\u{b}' || b == '\u{c}'
+}
+
+/// Stepwise f64 accumulation of the digit run (int digits then fraction
+/// digits) — the fallback for inputs longer than a u64 can hold exactly.
+priv fn accumulate_digits_f64(s: str, int_start: u64, int_len: u64, frac_start: u64, frac_len: u64) -> f64 {
+    let sig: f64 = 0.0
+    let k: u64 = 0
+    while k < int_len {
+        sig = sig * 10.0 + (s.byte(int_start + k) - '0').to_f64()
+        k += 1
+    }
+    k = 0
+    while k < frac_len {
+        sig = sig * 10.0 + (s.byte(frac_start + 1 + k) - '0').to_f64()
+        k += 1
+    }
+    sig
+}
+
+/// Scan an optional sign + digits + optional fraction + optional exponent at
+/// `off`. With `full`, everything past the number must be spaces. The value
+/// accumulates digits into an f64 then scales by powers of ten — exact for
+/// the ≤17-digit inputs that occur in practice, within a few ulps beyond
+/// (SQLite's own AtoF slow path has the same class of approximation).
+priv fn scan_number(s: str, off: u64, full: bool) -> Option<f64> {
+    let n = s.len()
+    let i = off
+    while i < n && is_space(s.byte(i)) {
+        i += 1
+    }
+    let neg = false
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let int_start = i
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+    }
+    let int_len = i - int_start
+    let frac_start = i
+    let frac_len: u64 = 0
+    if i < n && s.byte(i) == '.' {
+        let j = i + 1
+        while j < n && s.byte(j) >= '0' && s.byte(j) <= '9' {
+            j += 1
+        }
+        frac_len = j - i - 1
+        if int_len > 0 || frac_len > 0 {
+            i = j
+        }
+    }
+    if int_len == 0 && frac_len == 0 {
+        return .None
+    }
+    let exp: i64 = 0
+    let end = i
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let j = i + 1
+        let eneg = false
+        if j < n && (s.byte(j) == '+' || s.byte(j) == '-') {
+            eneg = s.byte(j) == '-'
+            j += 1
+        }
+        let edig = j
+        let eval: i64 = 0
+        while j < n && s.byte(j) >= '0' && s.byte(j) <= '9' {
+            if eval < 10000 {
+                eval = eval * 10 + (s.byte(j) - '0').to_i64()
+            }
+            j += 1
+        }
+        if j > edig {
+            exp = if eneg { -eval } else { eval }
+            end = j
+        }
+        // 'e' with no digits is not part of the number; stop before it.
+    }
+    if full {
+        let k = end
+        while k < n && is_space(s.byte(k)) {
+            k += 1
+        }
+        if k < n {
+            return .None
+        }
+    }
+    // Significant digits: when the total digit count fits a u64 (≤19),
+    // accumulate the magnitude exactly and convert once — that conversion
+    // is correctly rounded, so '9223372036854775808' yields exactly 2^63.
+    // Longer inputs accumulate stepwise in f64 (within a few ulps, like
+    // SQLite's own AtoF slow path on adversarial input).
+    let total = int_len + frac_len
+    let sig: f64 = 0.0
+    if total <= 19 {
+        let mag: u64 = 0
+        let ok = true
+        let k: u64 = 0
+        while k < int_len {
+            let d = (s.byte(int_start + k) - '0').to_u64()
+            if mag > (0xffffffffffffffff - d) / 10 {
+                ok = false
+            } else {
+                mag = mag * 10 + d
+            }
+            k += 1
+        }
+        if ok {
+            k = 0
+            while k < frac_len {
+                let d = (s.byte(frac_start + 1 + k) - '0').to_u64()
+                if mag > (0xffffffffffffffff - d) / 10 {
+                    ok = false
+                } else {
+                    mag = mag * 10 + d
+                }
+                k += 1
+            }
+        }
+        if ok {
+            sig = mag.to_f64()
+        } else {
+            sig = accumulate_digits_f64(s, int_start, int_len, frac_start, frac_len)
+        }
+    } else {
+        sig = accumulate_digits_f64(s, int_start, int_len, frac_start, frac_len)
+    }
+    if neg {
+        sig = -sig
+    }
+    let e = exp - frac_len.to_i64()
+    if e > 400 {
+        e = 400
+    }
+    if e < -400 {
+        e = -400
+    }
+    let v = sig
+    let m: i64 = 0
+    // Scale in chunks of at most 22: 10^k is exactly representable for
+    // k <= 22, so one multiplication/division per chunk is correctly
+    // rounded ("3.14" must not pick up two roundings from /10/10).
+    if e >= 0 {
+        while m < e {
+            let chunk = if e - m > 22 { 22 } else { (e - m).to_u64() }
+            v *= pow10_exact(chunk)
+            m += chunk.to_i64()
+        }
+    } else {
+        while m > e {
+            let chunk = if m - e > 22 { 22 } else { (m - e).to_u64() }
+            v /= pow10_exact(chunk)
+            m -= chunk.to_i64()
+        }
+    }
+    .Some(v)
+}
+
+/// 10^k for k <= 22 — every step's result is exactly representable, so
+/// the loop never rounds.
+priv fn pow10_exact(k: u64) -> f64 {
+    let p: f64 = 1.0
+    let i: u64 = 0
+    while i < k {
+        p *= 10.0
+        i += 1
+    }
+    p
+}
+
+/// sqlite3AtoF with the whole-string requirement: None unless the text is
+/// exactly one number (spaces allowed around it).
+pub fn atof_full(s: str) -> Option<f64> {
+    scan_number(s, 0, true)
+}
+
+/// sqlite3AtoF prefix semantics (CAST): the longest numeric prefix, or None
+/// when no digits are present.
+pub fn atof_prefix(s: str) -> Option<f64> {
+    scan_number(s, 0, false)
+}
+
+/// Scan [ws][sign]digits. `full` requires the rest to be spaces. When
+/// `saturate`, out-of-i64-range magnitudes clamp to the endpoint (CAST
+/// semantics); otherwise they miss (.None) so the float path can take over
+/// (alsoAnInt semantics).
+priv fn scan_int_mode(s: str, off: u64, full: bool, saturate: bool) -> Option<i64> {
+    let n = s.len()
+    let i = off
+    while i < n && is_space(s.byte(i)) {
+        i += 1
+    }
+    let neg = false
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+        neg = s.byte(i) == '-'
+        i += 1
+    }
+    let mag: u64 = 0
+    let over = false
+    let any = false
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let d = (s.byte(i) - '0').to_u64()
+        any = true
+        if mag > (0xffffffffffffffff - d) / 10 {
+            over = true
+        } else {
+            mag = mag * 10 + d
+        }
+        i += 1
+    }
+    if !any {
+        return .None
+    }
+    if full {
+        let k = i
+        while k < n && is_space(s.byte(k)) {
+            k += 1
+        }
+        if k < n {
+            return .None
+        }
+    }
+    if over {
+        if !saturate {
+            return .None
+        }
+        return .Some(if neg { -9223372036854775808 } else { 9223372036854775807 })
+    }
+    if neg {
+        if mag > 9223372036854775808 {
+            if !saturate {
+                return .None
+            }
+            return .Some(-9223372036854775808)
+        }
+        return .Some(0 - mag.to_i64())
+    }
+    if mag >= 9223372036854775808 {
+        if !saturate {
+            return .None
+        }
+        return .Some(9223372036854775807)
+    }
+    .Some(mag.to_i64())
+}
+
+/// sqlite3Atoi64 prefix semantics (CAST AS INTEGER), saturating.
+pub fn atoi64_prefix(s: str) -> Option<i64> {
+    scan_int_mode(s, 0, false, true)
+}
+
+// ---------------------------------------------------------------------------
+// Affinity application (write path: INSERT/UPDATE).
+// ---------------------------------------------------------------------------
+
+/// True when the double has an exact integer representation inside i64
+/// (sqlite3RealToI64 + sqlite3RealSameAsInt).
+priv fn real_to_int_if_lossless(r: f64) -> Option<i64> {
+    if r != r {
+        return .None
+    }
+    if r < -9223372036854775808.0 || r >= 9223372036854775808.0 {
+        return .None
+    }
+    let i = r.to_i64()
+    if i.to_f64() == r {
+        .Some(i)
+    } else {
+        .None
+    }
+}
+
+/// applyNumericAffinity: whole-string numeric conversion. A double with an
+/// exact integer representation in range becomes Int (alsoAnInt branch a);
+/// failing that, pure integer text that fits i64 exactly becomes Int
+/// (branch b — no saturation, so '9223372036854775808' falls through to
+/// Real); otherwise the value stays Real. None when the text is not one
+/// number (it remains Text).
+priv fn numeric_from_text(t: str) -> Option<Value> {
+    let parsed = scan_number(t, 0, true)
+    if parsed is .None {
+        return .None
+    }
+    let rv = parsed.unwrap_or(0.0)
+    if real_to_int_if_lossless(rv) is .Some(i) {
+        return .Some(.Int(i))
+    }
+    if scan_int_mode(t, 0, true, false) is .Some(i) {
+        return .Some(.Int(i))
+    }
+    .Some(.Real(rv))
+}
+
+/// Apply a column's affinity to a value on INSERT/UPDATE (vdbe.c
+/// applyAffinity). For REAL affinity an integer result outside ±2^47 is
+/// folded to Real — the storage decision MEM_IntReal makes inside
+/// OP_MakeRecord (an 8-byte integer under REAL affinity is stored as an
+/// 8-byte float instead).
+pub fn apply_affinity(move v: Value, aff: Affinity) -> Value {
+    match aff {
+        .None => v
+        .Text => match v {
+            .Int(i) => .Text(int_to_text(i))
+            .Real(r) => .Text(real_to_text(r))
+            _ => v
+        }
+        .Numeric | .Integer | .Real => {
+            let converted: Option<Value> = match v {
+                .Text(t) => numeric_from_text(t),
+                .Real(r) => {
+                    if real_to_int_if_lossless(r) is .Some(i) {
+                        .Some(.Int(i))
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            if converted is .Some(nv) {
+                // REAL affinity stores integers beyond the 6-byte boundary
+                // as reals — the MEM_IntReal rule inside OP_MakeRecord.
+                if aff == .Real && nv is .Int(i) && (i > 140737488355327 || i < -140737488355328) {
+                    return .Real(i.to_f64())
+                }
+                return nv
+            }
+            v
+        }
+    }
+}
+
+/// The read path (expr.c emits OP_RealAffinity for REAL-affinity columns):
+/// a stored integer comes back as a real.
+pub fn apply_read_affinity(move v: Value, aff: Affinity) -> Value {
+    if aff == .Real && v is .Int(i) {
+        return .Real(i.to_f64())
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Comparison (BINARY collation).
+// ---------------------------------------------------------------------------
+
+priv fn class_rank(v: Value) -> u64 {
+    match v {
+        .Null => 0
+        .Int(_) | .Real(_) => 1
+        .Text(_) => 2
+        .Blob(_) => 3
+    }
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0
+    while i < n {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+        i += 1
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+/// NaN sorts before every other number and equals itself (v1 policy; SQLite
+/// leaves NaN comparison order to the platform in places).
+priv fn cmp_real(x: f64, y: f64) -> Ordering {
+    if x != x {
+        if y != y {
+            return .Equal
+        }
+        return .Less
+    }
+    if y != y {
+        return .Greater
+    }
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Exact when the real is integral and in range; otherwise compared through
+/// the double conversion (differs from SQLite's exact int-real compare only
+/// for |int| > 2^53 against fractional reals).
+priv fn cmp_int_real(x: i64, y: f64) -> Ordering {
+    if y != y {
+        return .Greater
+    }
+    if y < -9223372036854775808.0 {
+        return .Greater
+    }
+    if y >= 9223372036854775808.0 {
+        return .Less
+    }
+    let yi = y.to_i64()
+    if yi.to_f64() == y {
+        if x < yi {
+            return .Less
+        }
+        if x > yi {
+            return .Greater
+        }
+        return .Equal
+    }
+    let xf = x.to_f64()
+    if xf < y {
+        return .Less
+    }
+    if xf > y {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Total order on values: NULL < numbers < text < blob; numbers compare
+/// numerically across Int/Real, text and blob byte-wise (sqlite3MemCompare
+/// with the BINARY collation).
+pub fn compare(a: Value, b: Value) -> Ordering {
+    let ra = class_rank(a)
+    let rb = class_rank(b)
+    if ra != rb {
+        if ra < rb {
+            return .Less
+        }
+        return .Greater
+    }
+    if ra == 0 {
+        return .Equal
+    }
+    if ra == 1 {
+        if a is .Int(x) {
+            if b is .Int(y) {
+                if x < y {
+                    return .Less
+                }
+                if x > y {
+                    return .Greater
+                }
+                return .Equal
+            }
+            if b is .Real(y) {
+                return cmp_int_real(x, y)
+            }
+            return .Equal
+        }
+        if a is .Real(x) {
+            if b is .Int(y) {
+                let c = cmp_int_real(y, x)
+                return flip(c)
+            }
+            if b is .Real(y) {
+                return cmp_real(x, y)
+            }
+            return .Equal
+        }
+        return .Equal
+    }
+    if ra == 2 {
+        if a is .Text(x) {
+            if b is .Text(y) {
+                return cmp_bytes(x, y)
+            }
+        }
+        return .Equal
+    }
+    if a is .Blob(x) {
+        if b is .Blob(y) {
+            return cmp_bytes(x, y)
+        }
+    }
+    .Equal
+}
+
+priv fn flip(o: Ordering) -> Ordering {
+    if o is .Less {
+        return .Greater
+    }
+    if o is .Greater {
+        return .Less
+    }
+    .Equal
+}
+
+// ---------------------------------------------------------------------------
+// NOCASE collation.
+// ---------------------------------------------------------------------------
+
+/// ASCII case fold of the NOCASE collation (src/global.c sqlite3UpperToLower):
+/// only 'A'..'Z' fold (+32); every other byte maps to itself, so non-ASCII
+/// text compares bytewise.
+priv fn fold_case(c: u8) -> u8 {
+    if c >= 65 {
+        if c <= 90 {
+            return c + 32
+        }
+    }
+    c
+}
+
+/// The fold loop of sqlite3_strnicmp (src/util.c), applied to the min of the
+/// two lengths: advance while bytes remain, the LEFT operand is not NUL, and
+/// the folded bytes are equal. A left NUL ends the scan with the folded
+/// difference (the right operand's NUL state is irrelevant — a right NUL
+/// simply differs in the fold); exhausting the length returns 0 and lets the
+/// caller apply nocaseCollatingFunc's length tiebreak (nKey1-nKey2,
+/// src/main.c).
+priv fn cmp_nocase_bytes(x: [u8], y: [u8]) -> Ordering {
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    let i: u64 = 0
+    while i < n {
+        let xb = x[i]
+        let ca = fold_case(xb)
+        let cb = fold_case(y[i])
+        if ca != cb {
+            if ca < cb {
+                return .Less
+            }
+            return .Greater
+        }
+        if xb == 0 {
+            // Left NUL with an equal fold on the right (also NUL): the scan
+            // stops with 0 and the length decides.
+            break
+        }
+        i += 1
+    }
+    if x.len() < y.len() {
+        return .Less
+    }
+    if x.len() > y.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+/// NOCASE collation (src/main.c nocaseCollatingFunc): ASCII-only case
+/// folding, applied ONLY to text-vs-text pairs. sqlite3MemCompare consults
+/// the collation only when neither side is NULL or numeric, and the index
+/// key paths (sqlite3VdbeRecordCompareWithSkip, src/vdbeaux.c) fold only
+/// when the stored side is text as well — blob sides take the class/memcmp
+/// paths — so every non-text-text pair keeps the BINARY total order.
+pub fn compare_nocase(a: Value, b: Value) -> Ordering {
+    if a is .Text(x) {
+        if b is .Text(y) {
+            return cmp_nocase_bytes(x, y)
+        }
+    }
+    compare(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Text rendering.
+// ---------------------------------------------------------------------------
+
+/// Decimal text of an integer.
+pub fn int_to_text(i: i64) -> str {
+    "$i"
+}
+
+priv fn pow_int(base: u64, k: u64) -> std.bigint.BigInt {
+    let result = std.bigint.BigInt.one()
+    let b = std.bigint.BigInt.from_u64(base)
+    let e = k
+    while e > 0 {
+        if (e & 1) == 1 {
+            result = std.bigint.BigInt.mul(result, b)
+        }
+        b = std.bigint.BigInt.mul(b, b)
+        e >>= 1
+    }
+    result
+}
+
+/// True when digit 16 of `ds` (beyond the first 15) rounds the 15-digit
+/// prefix up: nearest, ties-to-even (C printf rounding).
+priv fn rounds_up(ds: [u8]) -> bool {
+    let c = ds[15]
+    if c > '5' {
+        return true
+    }
+    if c < '5' {
+        return false
+    }
+    let k: u64 = 16
+    while k < ds.len() {
+        if ds[k] != '0' {
+            return true
+        }
+        k += 1
+    }
+    (ds[14] & 1) == 1
+}
+
+priv fn push_digits_trimmed(mut out: std.bytes.Bytes, ds: [u8], from: u64) {
+    // ds[from..] with trailing zeros trimmed; at least one digit is kept by
+    // the callers when the slice would be empty.
+    let last: u64 = 0
+    let any = false
+    let k = from
+    while k < ds.len() {
+        if ds[k] != '0' {
+            last = k
+            any = true
+        }
+        k += 1
+    }
+    if !any {
+        out.push_byte('0')
+        return
+    }
+    k = from
+    while k <= last {
+        out.push_byte(ds[k])
+        k += 1
+    }
+}
+
+/// Render an f64 exactly like SQLite's "%!.15g" (vdbeMemRenderNum):
+/// 15 significant digits taken from the *exact* binary value via BigInt
+/// (5e-324 prints as 4.94065645841247e-324, not 5e-324), %g switching at
+/// exponent < -4 or >= 15, trailing zeros trimmed but the mantissa always
+/// keeps one decimal digit: 2.0 -> "2.0", 1e100 -> "1.0e+100",
+/// 1e-7 -> "1.0e-07", 1/3 -> "0.333333333333333".
+pub fn real_to_text(r: f64) -> str {
+    if r != r {
+        return "NaN"
+    }
+    if r == std.f64.INFINITY {
+        return "Inf"
+    }
+    if r == std.f64.NEG_INFINITY {
+        return "-Inf"
+    }
+    if r == 0.0 {
+        // Covers -0.0: the reference prints "0.0".
+        return "0.0"
+    }
+    let neg = r < 0.0
+    let a: f64 = if neg { -r } else { r }
+    // Exact decomposition a = m × 2^e2 with m a 53-bit integer.
+    let bits = std.f64.to_bits(a)
+    let exp_field = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000fffffffffffff
+    let m_e2: (u64, i64) = if exp_field == 0 {
+        (mant, -1074)
+    } else {
+        (mant | 0x0010000000000000, exp_field.to_i64() - 1075)
+    }
+    let m = m_e2.0
+    let e2 = m_e2.1
+    // Exact decimal digits: value = 0.<digits> × 10^e, no leading zeros.
+    // e2 >= 0: digits of m×2^e2, e = len.
+    // e2 < 0:  digits of m×5^(-e2), e = len - (-e2).
+    let big_m = std.bigint.BigInt.from_u64(m)
+    let digits_e = if e2 >= 0 {
+        let p = pow_int(2, e2.to_u64())
+        let ds = std.bigint.BigInt.to_str(std.bigint.BigInt.mul(big_m, p))
+        let ln = ds.len().to_i64()
+        (ds, ln)
+    } else {
+        let p = pow_int(5, (0 - e2).to_u64())
+        let ds = std.bigint.BigInt.to_str(std.bigint.BigInt.mul(big_m, p))
+        let ln = ds.len().to_i64() - (0 - e2)
+        (ds, ln)
+    }
+    let digits = digits_e.0
+    let e0 = digits_e.1
+    let ds: Vec<u8> = std.bytes.of_str(digits)
+    let e = e0
+    // Round to at most 15 significant digits.
+    if ds.len() > 15 {
+        if rounds_up(ds) {
+            let i: u64 = 14
+            loop {
+                if ds[i] == '9' {
+                    ds[i] = '0'
+                    if i == 0 {
+                        ds[0] = '1'
+                        e += 1
+                        break
+                    }
+                    i -= 1
+                } else {
+                    ds[i] = ds[i] + 1
+                    break
+                }
+            }
+        }
+        ds = ds[0..15].to_vec()
+    }
+    let sci = e - 1
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte('-')
+    }
+    if sci < -4 || sci >= 15 {
+        // Exponential form: d.ddd e±dd (mantissa keeps ≥1 decimal digit).
+        out.push_byte(ds[0])
+        out.push_byte('.')
+        push_digits_trimmed(mut out, ds, 1)
+        out.push_str("e")
+        if sci < 0 {
+            out.push_byte('-')
+        } else {
+            out.push_byte('+')
+        }
+        let mag = if sci < 0 { -sci } else { sci }
+        if mag >= 100 {
+            out.push_byte((mag / 100).to_u8() + '0')
+            out.push_byte(((mag / 10) % 10).to_u8() + '0')
+            out.push_byte((mag % 10).to_u8() + '0')
+        } else if mag >= 10 {
+            out.push_byte((mag / 10).to_u8() + '0')
+            out.push_byte((mag % 10).to_u8() + '0')
+        } else {
+            out.push_byte('0')
+            out.push_byte(mag.to_u8() + '0')
+        }
+    } else if e <= 0 {
+        // Fixed form below 1: 0.000ddd
+        out.push_byte('0')
+        out.push_byte('.')
+        let z: i64 = 0
+        let k = z
+        while k < -e {
+            out.push_byte('0')
+            k += 1
+        }
+        push_digits_trimmed(mut out, ds, 0)
+    } else {
+        // Fixed form: integer part padded to e digits, fraction trimmed.
+        let k: u64 = 0
+        while k < e.to_u64() {
+            if k < ds.len() {
+                out.push_byte(ds[k])
+            } else {
+                out.push_byte('0')
+            }
+            k += 1
+        }
+        out.push_byte('.')
+        if ds.len() > e.to_u64() {
+            push_digits_trimmed(mut out, ds, e.to_u64())
+        } else {
+            out.push_byte('0')
+        }
+    }
+    // Pure ASCII by construction; Malformed is unreachable.
+    out.to_str() ?? ""
+}
+
+/// SQLite's value→text conversion (CAST AS TEXT / TEXT-affinity stringify /
+/// the CLI). NULL maps to ""; blobs decode as UTF-8 lossily.
+pub fn value_to_text(move v: Value) -> str {
+    match v {
+        .Null => ""
+        .Int(i) => int_to_text(i)
+        .Real(r) => real_to_text(r)
+        .Text(t) => t
+        .Blob(b) => std.text.from_utf8_lossy(b.view_of())
+    }
+}
+
+/// CLI-style display: NULL is empty, blobs show as x'…' hex (lowercase,
+/// like the sqlite3 shell's default).
+pub fn value_display(move v: Value) -> str {
+    match v {
+        .Null => ""
+        .Blob(b) => "x'${std.enc.hex_str(b.view_of())}'"
+        other => value_to_text(other)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CAST (src/vdbeapi.c sqlite3VdbeMemCast + func.c casting rules).
+// ---------------------------------------------------------------------------
+
+/// CAST(x AS INTEGER): truncate reals toward zero (saturating), prefix-parse
+/// text, NULL stays NULL.
+pub fn cast_to_integer(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Int(_) => v
+        .Real(r) => .Int(r.to_i64())
+        .Text(t) => .Int(atoi64_prefix(t) ?? 0)
+        .Blob(b) => .Int(atoi64_prefix(std.text.from_utf8_lossy(b.view_of())) ?? 0)
+    }
+}
+
+/// CAST(x AS REAL): prefix-parse text; ints widen; NULL stays NULL.
+pub fn cast_to_real(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Int(i) => .Real(i.to_f64())
+        .Real(_) => v
+        .Text(t) => .Real(atof_prefix(t) ?? 0.0)
+        .Blob(b) => .Real(atof_prefix(std.text.from_utf8_lossy(b.view_of())) ?? 0.0)
+    }
+}
+
+/// CAST(x AS TEXT).
+pub fn cast_to_text(move v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Blob(_) | .Text(_) | .Int(_) | .Real(_) => .Text(value_to_text(v))
+    }
+}
+
+/// CAST(x AS BLOB): text and numbers convert through their text form
+/// (CAST(65 AS BLOB) is x'3635' — the bytes of "65").
+pub fn cast_to_blob(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Blob(_) => v
+        .Text(t) => .Blob(std.bytes.of_str(t))
+        .Int(i) => .Blob(std.bytes.of_str(int_to_text(i)))
+        .Real(r) => .Blob(std.bytes.of_str(real_to_text(r)))
+    }
+}
+
+/// CAST(x AS NUMERIC): prefix float parse, then an exact integer wins
+/// ('1.5e3' casts to 1500, '.5' to 0.5, non-numeric text to 0).
+pub fn cast_to_numeric(v: Value) -> Value {
+    match v {
+        .Null => .Null
+        .Int(_) | .Real(_) => v
+        .Text(t) => {
+            if atof_prefix(t) is .Some(r) {
+                if real_to_int_if_lossless(r) is .Some(ii) {
+                    return .Int(ii)
+                }
+                return .Real(r)
+            }
+            .Int(0)
+        }
+        .Blob(b) => cast_to_numeric(.Text(std.text.from_utf8_lossy(b.view_of())))
+    }
+}

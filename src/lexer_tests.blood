@@ -1,0 +1,157 @@
+namespace sqlb.lexer
+
+// Tokenizer tests: shapes quoted from SQLite's tokenizer semantics plus
+// escape/comment/number edge cases.
+
+test "tokenizes a select statement" {
+    let toks = tokenize("SELECT id, name FROM users WHERE id = 42;")?
+    assert toks.len() == 12
+    assert toks[0] == .Name("SELECT")
+    assert toks[1] == .Name("id")
+    assert toks[2] == .Punct(',')
+    assert toks[3] == .Name("name")
+    assert toks[4] == .Name("FROM")
+    assert toks[5] == .Name("users")
+    assert toks[6] == .Name("WHERE")
+    assert toks[7] == .Name("id")
+    assert toks[8] == .Punct('=')
+    assert toks[9] == .Integer(42)
+    assert toks[10] == .Punct(';')
+    assert toks[11] == .End
+}
+
+test "string literals decode doubled quotes" {
+    let toks = tokenize("'it''s, ok' 'x'")?
+    assert toks.len() == 3
+    assert toks[0] == .Str(std.bytes.of_str("it's, ok"))
+    assert toks[1] == .Str(std.bytes.of_str("x"))
+    assert toks[2] == .End
+    // Empty string literal.
+    let t2 = tokenize("''")?
+    assert t2[0] == .Str(Vec.filled(0, 0))
+}
+
+test "quoted identifiers keep their case and unescape" {
+    let toks = tokenize("\"a\"\"b\" `c``d` [e]]f]")?
+    assert toks.len() == 4
+    assert toks[0] == .Name("a\"b")
+    assert toks[1] == .Name("c`d")
+    assert toks[2] == .Name("e]f")
+    assert toks[3] == .End
+}
+
+test "numbers: integers, floats, exponents, leading dot, hex" {
+    let toks = tokenize("42 3.14 1e5 1E+5 .5 0x1F 0XdeadBEEF 7.")?
+    assert toks[0] == .Integer(42)
+    assert toks[1] == .Float(3.14)
+    assert toks[2] == .Float(100000.0)
+    assert toks[3] == .Float(100000.0)
+    assert toks[4] == .Float(0.5)
+    assert toks[5] == .Integer(31)
+    assert toks[6] == .Integer(3735928559) // 0xdeadbeef fits i64; wider hex wraps
+    assert toks[7] == .Float(7.0)
+    assert toks[8] == .End
+    // "1e" without digits is an identifier suffix, not an exponent.
+    let t2 = tokenize("1e5x")?
+    assert t2[0] == .Float(100000.0)
+    assert t2[1] == .Name("x")
+}
+
+test "integer overflow is reported, not wrapped" {
+    let ok = tokenize("9223372036854775807")?
+    assert ok[0] == .Integer(9223372036854775807)
+    let over = try tokenize("9223372036854775808")
+    assert over is .Err(LexError.NumberOverflow { text: "9223372036854775808" })
+}
+
+test "comments are skipped" {
+    let toks = tokenize("SELECT -- line\n/* block */ 1;")?
+    assert toks[0] == .Name("SELECT")
+    assert toks[1] == .Integer(1)
+    assert toks[2] == .Punct(';')
+    assert toks[3] == .End
+    let bad = try tokenize("/* x")
+    assert bad is .Err(LexError.Unterminated { what: "comment" })
+    let bad2 = try tokenize("SELECT 1 /* x")
+    assert bad2 is .Err(LexError.Unterminated { what: "comment" })
+}
+
+test "two-byte operators" {
+    let toks = tokenize("a <= b >= c != d <> e == f || g")?
+    assert toks[1] == .Op("<=")
+    assert toks[3] == .Op(">=")
+    assert toks[5] == .Op("!=")
+    assert toks[7] == .Op("<>")
+    assert toks[9] == .Op("==")
+    assert toks[11] == .Op("||")
+}
+
+test "blob literals" {
+    let toks = tokenize("x'4869' X'DEAD' x''")?
+    assert toks[0] == .Blob([72u8, 105].to_vec())
+    assert toks[1] == .Blob([222u8, 173].to_vec())
+    assert toks[2] == .Blob(Vec.filled(0, 0))
+    let odd = try tokenize("x'4'")
+    assert odd is .Err(LexError.BadBlob)
+    let junk = try tokenize("x'4g'")
+    assert junk is .Err(LexError.BadBlob)
+    let unc = try tokenize("x'48")
+    assert unc is .Err(LexError.Unterminated { what: "blob" })
+}
+
+test "unterminated literals are errors" {
+    let s = try tokenize("'abc")
+    assert s is .Err(LexError.Unterminated { what: "'" })
+    let q = try tokenize("\"abc")
+    assert q is .Err(LexError.Unterminated { what: "\"" })
+    let bad = try tokenize("SELECT $ 1")
+    assert bad is .Err(LexError.Unexpected { byte: 0x24, at: 7 })
+}
+
+test "empty input is just End" {
+    let toks = tokenize("")?
+    assert toks.len() == 1
+    assert toks[0] == .End
+    let ws = tokenize("  \t\n ")?
+    assert ws.len() == 1
+    assert ws[0] == .End
+}
+
+test "insert statement shape" {
+    let toks = tokenize("INSERT INTO t VALUES (1, 'a', NULL);")?
+    assert toks[0] == .Name("INSERT")
+    assert toks[1] == .Name("INTO")
+    assert toks[2] == .Name("t")
+    assert toks[3] == .Name("VALUES")
+    assert toks[4] == .Punct('(')
+    assert toks[5] == .Integer(1)
+    assert toks[6] == .Punct(',')
+    assert toks[7] == .Str(std.bytes.of_str("a"))
+    assert toks[8] == .Punct(',')
+    assert toks[9] == .Name("NULL")
+    assert toks[10] == .Punct(')')
+    assert toks[11] == .Punct(';')
+    assert toks[12] == .End
+}
+
+test "random bytes never panic" {
+    verify.property(seed: 20261231, trials: 3000) { mut t =>
+        let n = t.pick(48)
+        let bytes: Vec<u8> = Vec.filled(n, 0)
+        let k: u64 = 0
+        while k < n {
+            bytes[k] = t.draw<u8>()
+            k += 1
+        }
+        // Tokenize either succeeds (and ends with End, never exceeding the
+        // input byte count in tokens) or fails with a clean LexError —
+        // neither outcome may panic.
+        let r = try tokenize(bytes.view_of())
+        if r is .Ok(toks) {
+            let last = toks[toks.len() - 1]
+            last == .End && toks.len() <= n + 1
+        } else {
+            true
+        }
+    }
+}

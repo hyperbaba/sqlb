@@ -1,0 +1,323 @@
+namespace sqlb.lexer
+
+// The SQL tokenizer, after src/tokenize.c. Two deliberate simplifications
+// for v1: keywords are NOT classified here (the parser matches Name tokens
+// case-insensitively, which is also what parse.y's token stack effectively
+// does for the keywords v1 uses), and identifiers/strings are decoded as
+// UTF-8 (lossily for names and string literals — the file header pins the
+// encoding, so invalid sequences only occur in corrupt input).
+//
+// Token shapes mirror what the recursive-descent parser needs:
+//   Integer/Float  numeric literals (hex integers wrap like SQLite's u64)
+//   Str/Blob       '...' literals (escape '' inside) and x'...' blobs
+//   Name           bare or quoted ("...", `...`, [...]) identifier/keyword
+//   Punct          single-byte punctuation and operators
+//   Op             two-byte operators: <= >= != <> == ||
+//   End            end of input (always the last token)
+
+@derive(Eq, Show)
+pub enum LexError {
+    Unterminated { what: str }
+    Unexpected { byte: u8, at: u64 }
+    NumberOverflow { text: str }
+    BadBlob
+}
+
+@derive(Eq, Show)
+pub enum Tok {
+    Integer(i64)
+    Float(f64)
+    Str(Vec<u8>)
+    Blob(Vec<u8>)
+    Name(str)
+    Punct(u8)
+    Op(str)
+    End
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn hex_val(c: u8) -> u64 {
+    if c <= '9' {
+        (c - '0').to_u64()
+    } else if c <= 'F' {
+        (c - 'A').to_u64() + 10
+    } else {
+        (c - 'a').to_u64() + 10
+    }
+}
+
+/// Tokenize `sql`; the result always ends with .End. Fails on the first
+/// malformed literal (unterminated quote, bad blob, integer overflow).
+pub fn tokenize(sql: [u8]) -> Vec<Tok> fails { LexError } {
+    let toks: Vec<Tok> = []
+    let n = sql.len()
+    let i: u64 = 0
+    while i < n {
+        let c = sql[i]
+        if is_space_byte(c) {
+            i += 1
+            continue
+        }
+        // Comments: -- to end of line, /* ... */ (non-nesting).
+        if c == '-' && i + 1 < n && sql[i + 1] == '-' {
+            i += 2
+            while i < n && sql[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == '/' && i + 1 < n && sql[i + 1] == '*' {
+            i += 2
+            let closed = false
+            while i + 1 < n && !closed {
+                if sql[i] == '*' && sql[i + 1] == '/' {
+                    i += 2
+                    closed = true
+                } else {
+                    i += 1
+                }
+            }
+            if !closed {
+                fail LexError.Unterminated { what: "comment" }
+            }
+            continue
+        }
+        // Numbers: hex integers, decimal integers, floats (a leading dot
+        // starts a float: ".5" is a number in SQLite).
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(sql[i + 1])) {
+            let (t, next) = lex_number(sql, i)?
+            toks.push(t)
+            i = next
+            continue
+        }
+        // x'...' blob literals (only when the quote follows immediately).
+        if (c == 'x' || c == 'X') && i + 1 < n && sql[i + 1] == '\'' {
+            let (b, next) = lex_blob(sql, i)?
+            toks.push(.Blob(b))
+            i = next
+            continue
+        }
+        // String literals: '...' with '' escapes.
+        if c == '\'' {
+            let (s, next) = lex_quoted(sql, i, '\'')?
+            toks.push(.Str(s))
+            i = next
+            continue
+        }
+        // Quoted identifiers: "..." (`...` or [...]) with doubled escapes.
+        if c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c }
+            let (nm, next) = lex_quoted(sql, i, close)?
+            toks.push(.Name(std.text.from_utf8_lossy(nm.view_of())))
+            i = next
+            continue
+        }
+        // Bare identifiers / keywords.
+        if is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(sql[i]) {
+                i += 1
+            }
+            let raw = sql[start..i]
+            toks.push(.Name(std.text.from_utf8_lossy(raw.to_vec().view_of())))
+            continue
+        }
+        // Two-byte operators.
+        if i + 1 < n {
+            let c2 = sql[i + 1]
+            let op = if c == '<' && c2 == '>' { "<>" }
+                else if c == '!' && c2 == '=' { "!=" }
+                else if c == '<' && c2 == '=' { "<=" }
+                else if c == '>' && c2 == '=' { ">=" }
+                else if c == '=' && c2 == '=' { "==" }
+                else if c == '|' && c2 == '|' { "||" }
+                else { "" }
+            if op.len() > 0 {
+                toks.push(.Op(op))
+                i += 2
+                continue
+            }
+        }
+        // Single-byte punctuation (includes = < > + - * / % , ; ( ) .).
+        if is_punct(c) {
+            toks.push(.Punct(c))
+            i += 1
+            continue
+        }
+        fail LexError.Unexpected { byte: c, at: i }
+    }
+    toks.push(.End)
+    toks
+}
+
+priv fn is_punct(c: u8) -> bool {
+    c == '=' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%'
+        || c == ',' || c == ';' || c == '(' || c == ')' || c == '.'
+}
+
+/// Lex the quoted run starting at `start` with closing byte `close`;
+/// returns the decoded contents and the index after the close.
+priv fn lex_quoted(sql: [u8], start: u64, close: u8) -> (Vec<u8>, u64) fails { LexError } {
+    let out = std.bytes.Bytes.new()
+    let n = sql.len()
+    let i = start + 1
+    let done = false
+    while i < n && !done {
+        let c = sql[i]
+        if c == close {
+            if i + 1 < n && sql[i + 1] == close {
+                // Doubled escape: a literal close byte.
+                let _ = out.push_byte(close)
+                i += 2
+            } else {
+                i += 1
+                done = true
+            }
+        } else {
+            let _ = out.push_byte(c)
+            i += 1
+        }
+    }
+    if !done {
+        let what = if close == '\'' { "'" } else if close == '"' { "\"" }
+            else if close == '`' { "`" } else { "]" }
+        fail LexError.Unterminated { what: what }
+    }
+    let v = out.into_vec()
+    (v, i)
+}
+
+/// Lex an x'...' blob literal at `start`; returns the bytes and the index
+/// after the close. An odd digit count is an error (SQLite rejects it too).
+priv fn lex_blob(sql: [u8], start: u64) -> (Vec<u8>, u64) fails { LexError } {
+    let n = sql.len()
+    let i = start + 2
+    let nibbles: Vec<u64> = []
+    let done = false
+    while i < n && !done {
+        let c = sql[i]
+        if c == '\'' {
+            i += 1
+            done = true
+        } else if is_hex(c) {
+            let _ = nibbles.push(hex_val(c))
+            i += 1
+        } else {
+            fail LexError.BadBlob
+        }
+    }
+    if !done {
+        fail LexError.Unterminated { what: "blob" }
+    }
+    if (nibbles.len() % 2) != 0 {
+        fail LexError.BadBlob
+    }
+    let out: Vec<u8> = Vec.filled(nibbles.len() / 2, 0)
+    let k: u64 = 0
+    while k + 1 < nibbles.len() {
+        out[k / 2] = ((nibbles[k] << 4) | nibbles[k + 1]).to_u8()
+        k += 2
+    }
+    (out, i)
+}
+
+/// Lex the numeric literal at `start`; returns the token and the index
+/// after it. Integer literals wrap on overflow like SQLite's u64 handling;
+/// decimal integers beyond i64 fail with NumberOverflow (the float path
+/// takes over only when '.' or an exponent is present).
+priv fn lex_number(sql: [u8], start: u64) -> (Tok, u64) fails { LexError } {
+    let n = sql.len()
+    let i: u64 = start
+    // Hex integers: 0x followed by at least one hex digit.
+    if sql[i] == '0' && i + 1 < n && (sql[i + 1] == 'x' || sql[i + 1] == 'X')
+        && i + 2 < n && is_hex(sql[i + 2]) {
+        let mag: u64 = 0
+        let k = i + 2
+        while k < n && is_hex(sql[k]) {
+            mag = (mag << 4) | hex_val(sql[k])
+            k += 1
+        }
+        return (.Integer(mag.to_i64()), k)
+    }
+    let is_float = false
+    // Integer part (may be empty when the literal starts with '.').
+    let digits: Vec<u8> = []
+    while i < n && is_digit(sql[i]) {
+        let _ = digits.push(sql[i])
+        i += 1
+    }
+    if i < n && sql[i] == '.' {
+        is_float = true
+        let _ = digits.push('.')
+        i += 1
+        while i < n && is_digit(sql[i]) {
+            let _ = digits.push(sql[i])
+            i += 1
+        }
+    }
+    // Exponent: only when e/E is followed by digits (optionally signed).
+    if i < n && (sql[i] == 'e' || sql[i] == 'E') {
+        let j = i + 1
+        let signed = j < n && (sql[j] == '+' || sql[j] == '-')
+        let after = if signed { j + 1 } else { j }
+        if after < n && is_digit(sql[after]) {
+            is_float = true
+            let _ = digits.push(sql[i])
+            i += 1
+            if signed {
+                let _ = digits.push(sql[i])
+                i += 1
+            }
+            while i < n && is_digit(sql[i]) {
+                let _ = digits.push(sql[i])
+                i += 1
+            }
+        }
+    }
+    if digits.len() == 0 {
+        fail LexError.Unexpected { byte: sql[start], at: start }
+    }
+    let text = std.text.from_utf8_lossy(digits.view_of())
+    if is_float {
+        let f = sqlb.value.atof_full(text) ?? 0.0
+        return (.Float(f), i)
+    }
+    // Decimal integer: fail when the value exceeds i64::MAX (v1 choice;
+    // SQLite would keep some of these as u64/REAL — rare in practice).
+    let mag: u64 = 0
+    let over = false
+    let k: u64 = 0
+    while k < digits.len() {
+        let d = (digits[k] - '0').to_u64()
+        if over || mag > (9223372036854775807 - d) / 10 {
+            over = true
+        } else {
+            mag = mag * 10 + d
+        }
+        k += 1
+    }
+    if over {
+        fail LexError.NumberOverflow { text: text }
+    }
+    (.Integer(mag.to_i64()), i)
+}

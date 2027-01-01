@@ -1,0 +1,1345 @@
+namespace sqlb.btree.test
+
+// B-tree tests: structure is verified three ways — by reading rows back
+// through the public API, by check_invariants (the I1-I3 laws of
+// btree.blood), and by a randomized model comparison.
+
+priv fn rec_text(s: str) -> Vec<u8> {
+    let vals: Vec<sqlb.value.Value> = [.Null, .Text(s.clone())]
+    sqlb.record.encode(vals.view_of())
+}
+
+priv fn rec_int(i: i64) -> Vec<u8> {
+    let vals: Vec<sqlb.value.Value> = [.Null, .Int(i)]
+    sqlb.record.encode(vals.view_of())
+}
+
+priv fn rec_blob(n: u64, fill: u8) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(n, fill)
+    let vals: Vec<sqlb.value.Value> = [.Null, .Blob(data)]
+    sqlb.record.encode(vals.view_of())
+}
+
+/// Model: replace-or-insert in rowid order.
+priv fn model_put(model: [(i64, Vec<u8>)], rowid: i64, move rec: Vec<u8>) -> Vec<(i64, Vec<u8>)> {
+    let out: Vec<(i64, Vec<u8>)> = []
+    let n = model.len()
+    let replaced = false
+    let placed = false
+    let i: u64 = 0
+    while i < n {
+        let e = model[i].clone()
+        if e.0 == rowid {
+            out.push((rowid, rec.clone()))
+            replaced = true
+            // The replacement already sits in sorted order; without this
+            // the first greater entry would push a second copy.
+            placed = true
+        } else if e.0 > rowid {
+            if !placed {
+                out.push((rowid, rec.clone()))
+                placed = true
+            }
+            out.push(e)
+        } else {
+            out.push(e)
+        }
+        i += 1
+    }
+    if !replaced && !placed {
+        out.push((rowid, rec))
+    }
+    out
+}
+
+priv fn model_del(model: [(i64, Vec<u8>)], rowid: i64) -> Vec<(i64, Vec<u8>)> {
+    let out: Vec<(i64, Vec<u8>)> = []
+    let n = model.len()
+    let i: u64 = 0
+    while i < n {
+        let e = model[i].clone()
+        if e.0 != rowid {
+            out.push(e)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn model_first_ge(model: [(i64, Vec<u8>)], target: i64) -> Option<(i64, Vec<u8>)> {
+    let n = model.len()
+    let i: u64 = 0
+    while i < n {
+        let e = model[i].clone()
+        if e.0 >= target {
+            return Option.Some(e)
+        }
+        i += 1
+    }
+    Option.None
+}
+
+test "single row round-trips" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "t.db")
+        let store = sqlb.store.Store.open(path)?
+        let schema_root = sqlb.btree.create(mut store)?
+        assert schema_root == 1
+        let root = sqlb.btree.create(mut store)?
+        assert root == 2
+        let rec = rec_text("alice")
+        let root2 = sqlb.btree.insert(mut store, root, 1, rec)?
+        assert root2 == root
+        let hit = sqlb.btree.seek_ge(mut store, root, 1)?
+        let hr: i64 = 0
+        let hrec: Vec<u8> = []
+        if hit is .Some(x) {
+            hr = x.0
+            hrec = x.1.clone()
+        }
+        assert hr == 1
+        assert hrec == rec
+        let mx = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx ?? 0) == 1
+        assert sqlb.btree.check_invariants(mut store, root)?
+        assert sqlb.btree.delete(mut store, root, 1)?
+        assert !sqlb.btree.delete(mut store, root, 1)?
+        let miss = sqlb.btree.seek_ge(mut store, root, 1)?
+        assert miss is .None
+        let mx2 = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx2 ?? -1) == -1
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "ascending inserts split and stay ordered" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "asc.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let i: u64 = 1
+        while i <= 800 {
+            root = sqlb.btree.insert(mut store, root, i.to_i64(), rec_int(i.to_i64()))?
+            i += 1
+        }
+        let mx = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx ?? 0) == 800
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 800
+        let j: u64 = 0
+        while j < all.len() {
+            assert all[j].0 == j.to_i64() + 1
+            j += 1
+        }
+        // Delete every odd rowid; the evens must survive in order.
+        let k: i64 = 1
+        while k <= 800 {
+            assert sqlb.btree.delete(mut store, root, k)?
+            k += 2
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all2 = sqlb.btree.scan_all(mut store, root)?
+        assert all2.len() == 400
+        let j2: u64 = 0
+        while j2 < all2.len() {
+            assert all2[j2].0 == (j2 + 1).to_i64() * 2
+            j2 += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "descending inserts stress the left edge" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "desc.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let i: i64 = 800
+        while i >= 1 {
+            root = sqlb.btree.insert(mut store, root, i, rec_int(i))?
+            i -= 1
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 800
+        let j: u64 = 0
+        while j < all.len() {
+            assert all[j].0 == j.to_i64() + 1
+            j += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "overflow payloads round-trip and free" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ovfl.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let big = rec_blob(10000, 0x5a)
+        let small = rec_text("tiny")
+        root = sqlb.btree.insert(mut store, root, 1, big)?
+        root = sqlb.btree.insert(mut store, root, 2, small)?
+        root = sqlb.btree.insert(mut store, root, 3, rec_blob(50000, 0xa5))?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let hit = sqlb.btree.seek_ge(mut store, root, 1)?
+        let hrec: Vec<u8> = []
+        if hit is .Some(x) {
+            hrec = x.1
+        }
+        assert hrec == big
+        let hit3 = sqlb.btree.seek_ge(mut store, root, 3)?
+        let h3: Vec<u8> = []
+        if hit3 is .Some(x) {
+            h3 = x.1
+        }
+        let vals3 = sqlb.record.decode(h3.view_of())?
+        assert vals3.len() == 2
+        let v3 = vals3[1].clone()
+        let blen: u64 = 0
+        if v3 is .Blob(b) {
+            blen = b.len()
+        }
+        assert blen == 50000
+        assert sqlb.btree.delete(mut store, root, 1)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let hit1 = sqlb.btree.seek_ge(mut store, root, 1)?
+        let r1: i64 = 0
+        if hit1 is .Some(x) {
+            r1 = x.0
+        }
+        assert r1 == 2
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 2
+        // Replace a big row with a small one, then with a big one again.
+        root = sqlb.btree.insert(mut store, root, 3, small)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        root = sqlb.btree.insert(mut store, root, 3, rec_blob(9000, 0x7f))?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all2 = sqlb.btree.scan_all(mut store, root)?
+        assert all2.len() == 2
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "deleting everything collapses the tree" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "collapse.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let i: u64 = 1
+        while i <= 500 {
+            root = sqlb.btree.insert(mut store, root, i.to_i64(), rec_int(i.to_i64()))?
+            i += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let k: u64 = 1
+        while k <= 500 {
+            assert sqlb.btree.delete(mut store, root, k.to_i64())?
+            k += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 0
+        let mx = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx ?? -1) == -1
+        // The empty tree must accept inserts again.
+        root = sqlb.btree.insert(mut store, root, 42, rec_text("again"))?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let hit = sqlb.btree.seek_ge(mut store, root, 42)?
+        let hr: i64 = 0
+        if hit is .Some(x) {
+            hr = x.0
+        }
+        assert hr == 42
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "duplicate rowid replaces" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "repl.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        root = sqlb.btree.insert(mut store, root, 7, rec_text("first"))?
+        root = sqlb.btree.insert(mut store, root, 7, rec_text("second"))?
+        root = sqlb.btree.insert(mut store, root, 7, rec_blob(6000, 0x11))?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 1
+        let vals = sqlb.record.decode(all[0].1.view_of())?
+        assert vals.len() == 2
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "extreme rowids sort and delete" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "extremes.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let min_id = 0 - 9223372036854775807 - 1
+        let max_id = 9223372036854775807
+        root = sqlb.btree.insert(mut store, root, max_id, rec_text("max"))?
+        root = sqlb.btree.insert(mut store, root, min_id, rec_text("min"))?
+        root = sqlb.btree.insert(mut store, root, 0, rec_text("zero"))?
+        root = sqlb.btree.insert(mut store, root, -5, rec_text("neg"))?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 4
+        assert all[0].0 == min_id
+        assert all[1].0 == -5
+        assert all[2].0 == 0
+        assert all[3].0 == max_id
+        let mx = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx ?? 0) == max_id
+        assert sqlb.btree.delete(mut store, root, max_id)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let mx2 = sqlb.btree.max_rowid(mut store, root)?
+        assert (mx2 ?? 0) == 0
+        assert sqlb.btree.delete(mut store, root, min_id)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all2 = sqlb.btree.scan_all(mut store, root)?
+        assert all2.len() == 2
+        assert all2[0].0 == -5
+        assert all2[1].0 == 0
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "the schema tree keeps page 1 as its root" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "schema.db")
+        let store = sqlb.store.Store.open(path)?
+        // create() on a fresh store allocates page 1 — exactly the schema
+        // b-tree's position. Grow it past one page and confirm the tree
+        // stays rooted at page 1 (the balance_deeper shape).
+        let root = sqlb.btree.create(mut store)?
+        assert root == 1
+        let i: u64 = 1
+        while i <= 600 {
+            let r = sqlb.btree.insert(mut store, 1, i.to_i64(), rec_text("row"))?
+            assert r == 1
+            i += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, 1)?
+        let all = sqlb.btree.scan_all(mut store, 1)?
+        assert all.len() == 600
+        let j: u64 = 0
+        while j < all.len() {
+            assert all[j].0 == j.to_i64() + 1
+            j += 1
+        }
+        // Page 1 must now be an interior page (flags 0x05) at offset 100.
+        let p1 = sqlb.store.Store.read_page(mut store, 1)?
+        assert p1[100] == 0x05
+        // Draining it entirely must leave a valid empty tree rooted at 1.
+        let k: u64 = 1
+        while k <= 600 {
+            assert sqlb.btree.delete(mut store, 1, k.to_i64())?
+            k += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, 1)?
+        let mx = sqlb.btree.max_rowid(mut store, 1)?
+        assert (mx ?? -1) == -1
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+
+
+test "fuzz against a sorted model" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree-fuzz")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "fuzz.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let model: Vec<(i64, Vec<u8>)> = []
+        let rng: u64 = 0x2545F491
+        let trial: u64 = 0
+        while trial < 30 {
+            let op: u64 = 0
+            while op < 150 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let choice = rng % 100
+                if choice < 62 {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let rowid = (rng % 250).to_i64() + 1
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let rec = if rng % 20 == 0 {
+                        rng = (rng * 1103515245 + 12345) % 2147483648
+                        rec_blob(4800 + rng % 2000, (rng % 251).to_u8())
+                    } else {
+                        rng = (rng * 1103515245 + 12345) % 2147483648
+                        rec_int(rowid * 1000 + (rng % 97).to_i64())
+                    }
+                    root = sqlb.btree.insert(mut store, root, rowid, rec)?
+                    model = model_put(model.view_of(), rowid, rec)
+                } else if choice < 85 {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let rowid = (rng % 260).to_i64()
+                    let gone = sqlb.btree.delete(mut store, root, rowid)?
+                    let in_model = false
+                    let k: u64 = 0
+                    while k < model.len() {
+                        if model[k].0 == rowid {
+                            in_model = true
+                        }
+                        k += 1
+                    }
+                    assert gone == in_model
+                    model = model_del(model.view_of(), rowid)
+                } else {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let target = (rng % 250).to_i64() + 1
+                    let hit = sqlb.btree.seek_ge(mut store, root, target)?
+                    let want = model_first_ge(model.view_of(), target)
+                    let hit_r: i64 = 0
+                    let hit_rec: Vec<u8> = []
+                    if hit is .Some(x) {
+                        hit_r = x.0
+                        hit_rec = x.1.clone()
+                    }
+                    let want_r: i64 = 0
+                    let want_rec: Vec<u8> = []
+                    if want is .Some(y) {
+                        want_r = y.0
+                        want_rec = y.1.clone()
+                    }
+                    assert hit_r == want_r
+                    assert hit_rec == want_rec
+                }
+                op += 1
+            }
+            assert sqlb.btree.check_invariants(mut store, root)?
+            let all = sqlb.btree.scan_all(mut store, root)?
+            assert all.len() == model.len()
+            let j: u64 = 0
+            while j < all.len() {
+                assert all[j].0 == model[j].0
+                assert all[j].1 == model[j].1
+                j += 1
+            }
+            trial += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+test "the root page number never changes across splits" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "stable.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        assert root == 2
+        // 5000 rows force leaf splits, an interior level, and interior
+        // root splits; the rootpgno must stay 2 throughout (SQLite's
+        // balance_deeper property — sqlite_master never needs updating).
+        let i: u64 = 1
+        while i <= 5000 {
+            let r = sqlb.btree.insert(mut store, root, i.to_i64(), rec_int(i.to_i64()))?
+            assert r == root
+            i += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let all = sqlb.btree.scan_all(mut store, root)?
+        assert all.len() == 5000
+        let j: u64 = 0
+        while j < all.len() {
+            assert all[j].0 == j.to_i64() + 1
+            j += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "scan_n returns the first cap rows and stops early" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "scann.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.create(mut store)?
+        // 3000 rows force interior levels; capped scans must still see the
+        // true rowid-order prefix.
+        let i: u64 = 1
+        while i <= 3000 {
+            sqlb.btree.insert(mut store, root, i.to_i64(), rec_int(i.to_i64()))?
+            i += 1
+        }
+        let first5 = sqlb.btree.scan_n(mut store, root, 5)?
+        assert first5.len() == 5
+        let j: u64 = 0
+        while j < 5 {
+            assert first5[j].0 == j.to_i64() + 1
+            j += 1
+        }
+        let all = sqlb.btree.scan_n(mut store, root, 0)?
+        assert all.len() == 3000
+        let over = sqlb.btree.scan_n(mut store, root, 99999)?
+        assert over.len() == 3000
+        let mid = sqlb.btree.scan_n(mut store, root, 1500)?
+        assert mid.len() == 1500
+        assert mid[1499].0 == 1500
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "apply_ops batches deletes and rewrites, matching the model" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-btree")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "applyops.db")
+        let store = sqlb.store.Store.open(path)?
+        let _ = sqlb.btree.create(mut store)?
+        let root = sqlb.btree.create(mut store)?
+        let model: Vec<(i64, Vec<u8>)> = []
+        let rng: u64 = 0xABCDEF
+        // Seed 800 rows (multi-leaf tree) with mixed sizes, including
+        // overflow payloads so rewrites exercise overflow freeing.
+        let i: u64 = 1
+        while i <= 800 {
+            let rec = if i % 25 == 0 {
+                rec_blob(5000 + i % 1500, (i % 251).to_u8())
+            } else {
+                rec_int(i.to_i64() * 7)
+            }
+            root = sqlb.btree.insert(mut store, root, i.to_i64(), rec)?
+            model = model_put(model.view_of(), i.to_i64(), rec)
+            i += 1
+        }
+        assert sqlb.btree.check_invariants(mut store, root)?
+        let round: u64 = 0
+        while round < 12 {
+            // Build a sorted batch: delete ~30 random rows, rewrite ~40.
+            let dels: Vec<i64> = []
+            let rew_rids: Vec<i64> = []
+            let rew_recs: Vec<Vec<u8>> = []
+            let k: u64 = 0
+            while k < 70 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let rid = (rng % 820).to_i64()
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                if rng % 2 == 0 {
+                    dels.push(rid)
+                } else {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let rec = if rng % 9 == 0 {
+                        rec_blob(4900 + rng % 900, (rng % 251).to_u8())
+                    } else {
+                        rec_int(rid * 13 + (rng % 89).to_i64())
+                    }
+                    rew_rids.push(rid)
+                    rew_recs.push(rec)
+                }
+                k += 1
+            }
+            // Build one op list (deletes as None, rewrites as Some),
+            // sort by rowid, and feed BOTH apply_ops and the model from
+            // that same order — apply_ops resolves a duplicate rowid to
+            // its last op, which is exactly sequential model application.
+            let ops: Vec<(i64, Option<Vec<u8>>)> = []
+            let d0: u64 = 0
+            while d0 < dels.len() {
+                ops.push((dels[d0], Option.None))
+                d0 += 1
+            }
+            let w0: u64 = 0
+            while w0 < rew_rids.len() {
+                ops.push((rew_rids[w0], Option.Some(rew_recs[w0].clone())))
+                w0 += 1
+            }
+            ops.sort_by { (a: (i64, Option<Vec<u8>>), b: (i64, Option<Vec<u8>>)) -> Ordering =>
+                if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+            }
+            sqlb.btree.apply_ops(mut store, root, ops.clone())?
+            let o: u64 = 0
+            while o < ops.len() {
+                let rep = ops[o].1.clone()
+                if rep is .Some(rec) {
+                    model = model_put(model.view_of(), ops[o].0, rec)
+                } else {
+                    model = model_del(model.view_of(), ops[o].0)
+                }
+                o += 1
+            }
+            let all = sqlb.btree.scan_all(mut store, root)?
+            assert all.len() == model.len()
+            let z: u64 = 0
+            while z < all.len() {
+                assert all[z].0 == model[z].0
+                assert all[z].1 == model[z].1
+                z += 1
+            }
+            assert sqlb.btree.check_invariants(mut store, root)?
+            round += 1
+        }
+        // Empty batch is a no-op.
+        let empty: Vec<(i64, Option<Vec<u8>>)> = []
+        sqlb.btree.apply_ops(mut store, root, empty)?
+        // Stray rowids (not in the tree) are dropped without corrupting.
+        let stray: Vec<(i64, Option<Vec<u8>>)> = [(999991, Option.None), (999992, Option.Some(rec_int(1)))]
+        sqlb.btree.apply_ops(mut store, root, stray)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        assert sqlb.btree.scan_all(mut store, root)?.len() == model.len()
+        // Batch-delete everything: the tree must collapse to an empty root.
+        let every: Vec<(i64, Option<Vec<u8>>)> = []
+        let e: u64 = 0
+        while e < model.len() {
+            every.push((model[e].0, Option.None))
+            e += 1
+        }
+        sqlb.btree.apply_ops(mut store, root, every)?
+        assert sqlb.btree.check_invariants(mut store, root)?
+        assert sqlb.btree.scan_all(mut store, root)?.len() == 0
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// index b-tree tests (X1-X5 of btree.blood's index section)
+// ---------------------------------------------------------------------------
+
+/// Model order comparator, independent of btree.blood's implementation:
+/// each key field under its column's collation and DESC flag (DESC flips by
+/// comparing the swapped operands — equivalent for a total order), the
+/// trailing rowid always ASC/BINARY.
+priv fn ixm_cmp(fa: [sqlb.value.Value], ra: i64, fb: [sqlb.value.Value], rb: i64, ki: [sqlb.btree.KeyCol]) -> Ordering {
+    let n = if fa.len() < fb.len() { fa.len() } else { fb.len() }
+    let i: u64 = 0
+    while i < n {
+        let c = if i < ki.len() {
+            let kc = ki[i]
+            if kc.coll == sqlb.btree.CollKind.NoCase {
+                if kc.desc {
+                    sqlb.value.compare_nocase(fb[i].clone(), fa[i].clone())
+                } else {
+                    sqlb.value.compare_nocase(fa[i].clone(), fb[i].clone())
+                }
+            } else if kc.desc {
+                sqlb.value.compare(fb[i].clone(), fa[i].clone())
+            } else {
+                sqlb.value.compare(fa[i].clone(), fb[i].clone())
+            }
+        } else {
+            sqlb.value.compare(fa[i].clone(), fb[i].clone())
+        }
+        if c != .Equal {
+            return c
+        }
+        i += 1
+    }
+    if ra < rb {
+        return .Less
+    }
+    if ra > rb {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Model for index entries: (rowid, key fields without the rowid), kept in
+/// the index's order under `ki`. A re-insert of a live rowid replaces its
+/// key (callers delete the old rec first — this mirrors the executor's
+/// contract).
+priv fn ixm_put(model: [(i64, Vec<sqlb.value.Value>)], rid: i64, move keys: Vec<sqlb.value.Value>, ki: [sqlb.btree.KeyCol]) -> Vec<(i64, Vec<sqlb.value.Value>)> {
+    let out: Vec<(i64, Vec<sqlb.value.Value>)> = []
+    let n = model.len()
+    let placed = false
+    let i: u64 = 0
+    while i < n {
+        let e = model[i].clone()
+        if e.0 == rid {
+            i += 1
+            continue
+        }
+        let c = ixm_cmp(keys.view_of(), rid, e.1.view_of(), e.0, ki)
+        let before = if c == .Equal { rid < e.0 } else { c == .Less }
+        if !placed && before {
+            out.push((rid, keys.clone()))
+            placed = true
+        }
+        out.push(e)
+        i += 1
+    }
+    if !placed {
+        out.push((rid, keys))
+    }
+    out
+}
+
+priv fn ixm_del(model: [(i64, Vec<sqlb.value.Value>)], rid: i64) -> Vec<(i64, Vec<sqlb.value.Value>)> {
+    let out: Vec<(i64, Vec<sqlb.value.Value>)> = []
+    let n = model.len()
+    let i: u64 = 0
+    while i < n {
+        let e = model[i].clone()
+        if e.0 != rid {
+            out.push(e)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Build the index record [keys..., rowid] from model key fields.
+priv fn ixm_rec(move keys: Vec<sqlb.value.Value>, rid: i64) -> Vec<u8> {
+    keys.push(.Int(rid))
+    sqlb.record.encode(keys.view_of())
+}
+
+/// The trailing rowid field of an index record.
+priv fn ixrid(rec: [u8]) -> i64 fails { sqlb.record.RecordError } {
+    let f = sqlb.record.decode(rec)?
+    if f.len() == 0 {
+        return 0
+    }
+    if f[f.len() - 1] is .Int(i) {
+        return i
+    }
+    return 0
+}
+
+test "index btree fuzz against a sorted model" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixfuzz")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixfuzz.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        let model: Vec<(i64, Vec<sqlb.value.Value>)> = []
+        let ki: Vec<sqlb.btree.KeyCol> = []
+        let rng: u64 = 0x1234ABCD
+        let round: u64 = 0
+        while round < 12 {
+            // A fresh tree per round with a fresh random KeyInfo: 1-2 key
+            // columns, random collation and direction per column. The model
+            // sort mirrors it (ixm_cmp); the tree must not carry order from
+            // a previous round's KeyInfo.
+            sqlb.btree.index_free_all(mut store, root)?
+            root = sqlb.btree.index_create(mut store)?
+            let model2: Vec<(i64, Vec<sqlb.value.Value>)> = []
+            model = model2
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            let ncol = 1 + rng % 2
+            let ki_built: Vec<sqlb.btree.KeyCol> = []
+            let ci: u64 = 0
+            while ci < ncol {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let coll = if rng % 2 == 0 {
+                    sqlb.btree.CollKind.Binary
+                } else {
+                    sqlb.btree.CollKind.NoCase
+                }
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let desc = rng % 2 == 0
+                ki_built.push(sqlb.btree.KeyCol { coll: coll, desc: desc })
+                ci += 1
+            }
+            ki = ki_built
+            let op: u64 = 0
+            while op < 220 {
+                rng = (rng * 1103515245 + 12345) % 2147483648
+                let choice = rng % 100
+                if choice < 55 || model.len() == 0 {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let rid = (rng % 3000 + 1).to_i64()
+                    let keys: Vec<sqlb.value.Value> = []
+                    let fk: u64 = 0
+                    while fk < ncol {
+                        rng = (rng * 1103515245 + 12345) % 2147483648
+                        let kind = rng % 10
+                        // Mixed key types: negatives, NULLs, mixed-case text
+                        // (NOCASE-meaningful), and overflow blobs (>
+                        // maxLocalIndex = 1001 bytes on a 4K page).
+                        let a: sqlb.value.Value = if kind == 0 {
+                            .Null
+                        } else if kind == 1 {
+                            .Int((rng % 121).to_i64() - 60)
+                        } else if kind == 2 {
+                            .Int((rng % 2000000000).to_i64())
+                        } else if kind == 3 {
+                            rng = (rng * 1103515245 + 12345) % 2147483648
+                            if rng % 2 == 0 {
+                                .Text("k${sqlb.value.int_to_text((rng % 500).to_i64())}")
+                            } else {
+                                .Text("K${sqlb.value.int_to_text((rng % 500).to_i64())}")
+                            }
+                        } else if kind == 4 {
+                            let data: Vec<u8> = Vec.filled(1500 + rng % 1500, (rng % 251).to_u8())
+                            .Blob(data)
+                        } else {
+                            .Int((rng % 61).to_i64() - 30)
+                        }
+                        keys.push(a)
+                        fk += 1
+                    }
+                    // A live rowid keeps exactly one key: delete the old rec
+                    // first (the executor's contract).
+                    let m: u64 = 0
+                    while m < model.len() {
+                        if model[m].0 == rid {
+                            let old = ixm_rec(model[m].1.clone(), rid)
+                            let gone = sqlb.btree.index_delete(mut store, root, old, ki.view_of())?
+                            assert gone
+                        }
+                        m += 1
+                    }
+                    let rec = ixm_rec(keys.clone(), rid)
+                    let (r2, dup) = sqlb.btree.index_insert(mut store, root, rec, false, ki.view_of())?
+                    root = r2
+                    assert dup is .None
+                    model = ixm_put(model.view_of(), rid, keys, ki.view_of())
+                } else {
+                    rng = (rng * 1103515245 + 12345) % 2147483648
+                    let pick = rng % model.len()
+                    let rid = model[pick].0
+                    let rec = ixm_rec(model[pick].1.clone(), rid)
+                    let gone = sqlb.btree.index_delete(mut store, root, rec, ki.view_of())?
+                    assert gone
+                    model = ixm_del(model.view_of(), rid)
+                }
+                op += 1
+            }
+            assert sqlb.btree.index_check_invariants(mut store, root, ki.view_of())?
+            let all = sqlb.btree.index_scan_all(mut store, root, ki.view_of())?
+            assert all.len() == model.len()
+            let z: u64 = 0
+            while z < all.len() {
+                let f = sqlb.record.decode(all[z].view_of())?
+                assert f.len() == ncol + 1
+                assert f[ncol] is .Int(fr) && fr == model[z].0 && ixm_cmp(f[0..ncol], fr, model[z].1.view_of(), model[z].0, ki.view_of()) == .Equal
+                z += 1
+            }
+            // Point and range queries against the model under the round's
+            // KeyInfo: eq on field0 (collation-aware), ge in the index's
+            // SQL order; both checked as rid sequences in model order.
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            let pk = rng % 4
+            let probe: sqlb.value.Value = if pk == 0 {
+                .Int(7)
+            } else if pk == 1 {
+                .Text("k7")
+            } else if pk == 2 {
+                .Text("K7")
+            } else {
+                .Null
+            }
+            let desc0 = ki.len() > 0 && ki[0].desc
+            let eqs = sqlb.btree.index_find_eq(mut store, root, probe, 0, ki.view_of())?
+            let want_eq: Vec<i64> = []
+            let e0: u64 = 0
+            while e0 < model.len() {
+                let c = ixm_cmp(model[e0].1.view_of(), 0, [probe.clone()], 0, ki.view_of())
+                if c == .Equal {
+                    want_eq.push(model[e0].0)
+                }
+                e0 += 1
+            }
+            assert eqs.len() == want_eq.len()
+            let e1: u64 = 0
+            while e1 < want_eq.len() {
+                assert eqs[e1].0 == want_eq[e1]
+                e1 += 1
+            }
+            let ges = sqlb.btree.index_scan_ge(mut store, root, probe, 0, ki.view_of())?
+            let want_ge: Vec<i64> = []
+            let e2: u64 = 0
+            while e2 < model.len() {
+                let c = ixm_cmp(model[e2].1.view_of(), 0, [probe.clone()], 0, ki.view_of())
+                let keep = if desc0 { c != .Greater } else { c != .Less }
+                if keep {
+                    want_ge.push(model[e2].0)
+                }
+                e2 += 1
+            }
+            assert ges.len() == want_ge.len()
+            let e3: u64 = 0
+            while e3 < want_ge.len() {
+                assert ges[e3].0 == want_ge[e3]
+                e3 += 1
+            }
+            // Bounded between: the rid sequence must match the model's
+            // entries whose field0 falls in [lo, hi] (inclusive, index
+            // order) — the hi bound stops the walk instead of collecting
+            // the whole tail (index_scan_ge). Same collected set under
+            // DESC (bounds are value bounds, not traversal bounds).
+            let lo_p: sqlb.value.Value = .Int(-10)
+            let hi_p: sqlb.value.Value = .Int(10)
+            let bes = sqlb.btree.index_scan_between(mut store, root, lo_p, hi_p, 0, ki.view_of())?
+            let want_be: Vec<i64> = []
+            let e4: u64 = 0
+            while e4 < model.len() {
+                let c_lo = ixm_cmp(model[e4].1.view_of(), 0, [lo_p.clone()], 0, ki.view_of())
+                let c_hi = ixm_cmp(model[e4].1.view_of(), 0, [hi_p.clone()], 0, ki.view_of())
+                let keep = if desc0 {
+                    c_lo != .Greater && c_hi != .Less
+                } else {
+                    c_lo != .Less && c_hi != .Greater
+                }
+                if keep {
+                    want_be.push(model[e4].0)
+                }
+                e4 += 1
+            }
+            assert bes.len() == want_be.len()
+            let e5: u64 = 0
+            while e5 < want_be.len() {
+                assert bes[e5].0 == want_be[e5]
+                e5 += 1
+            }
+            round += 1
+        }
+        // Deleting everything collapses the tree to an empty root leaf.
+        while model.len() > 0 {
+            let rid = model[0].0
+            let rec = ixm_rec(model[0].1.clone(), rid)
+            let gone = sqlb.btree.index_delete(mut store, root, rec, ki.view_of())?
+            assert gone
+            model = ixm_del(model.view_of(), rid)
+        }
+        assert model.len() == 0
+        assert sqlb.btree.index_check_invariants(mut store, root, ki.view_of())?
+        assert sqlb.btree.index_scan_all(mut store, root, ki.view_of())?.len() == 0
+        let page = sqlb.store.Store.read_page(mut store, root)?
+        // Page 1 carries its b-tree header at offset 100 (file-header area);
+        // every other page starts at 0. This fuzz store has no schema, so the
+        // index root IS page 1 — handle both shapes.
+        let foff = if root == 1 { 100 } else { 0 }
+        assert page[foff] == 0x0a
+        assert page[foff + 3] == 0 && page[foff + 4] == 0
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index eq_walk: interior keys never leak false matches" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixeqw")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixeqw.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        // 600 sequential int keys force leaf splits and interior pages.
+        let v: i64 = 1
+        while v <= 600 {
+            let rec = sqlb.record.encode([.Int(v), .Int(v * 2)])
+            let (r2, _) = sqlb.btree.index_insert(mut store, root, rec, false, [])?
+            root = r2
+            v += 1
+        }
+        // Probe every value in and around the range: eq results must match
+        // the model exactly (one hit per in-range value, none outside).
+        let p: i64 = -5
+        while p <= 605 {
+            let eqs = sqlb.btree.index_find_eq(mut store, root, .Int(p), 0, [])?
+            let want = if p >= 1 && p <= 600 { 1 } else { 0 }
+            assert eqs.len() == want
+            if want == 1 {
+                let f = sqlb.record.decode(eqs[0].1.view_of())?
+                assert f[0] is .Int(fv) && fv == p
+                assert eqs[0].0 == p * 2
+            }
+            p += 1
+        }
+        // ge mode: exactly the suffix of the model.
+        let g: i64 = 595
+        while g <= 605 {
+            let ges = sqlb.btree.index_scan_ge(mut store, root, .Int(g), 0, [])?
+            let want_g: i64 = if g <= 600 { 601 - g } else { 0 }
+            assert ges.len().to_i64() == want_g
+            g += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index btree UNIQUE flags duplicates and frees slots" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixuniq")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixuniq.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        let r1 = sqlb.record.encode([.Int(5), .Int(1)])
+        let (_, dup) = sqlb.btree.index_insert(mut store, root, r1, true, [])?
+        assert dup is .None
+        let r1b = sqlb.record.encode([.Int(5), .Int(2)])
+        let (_, dup2) = sqlb.btree.index_insert(mut store, root, r1b, true, [])?
+        assert dup2 is .Some(1)
+        // Idempotent re-insert of the identical entry is not a violation.
+        let (_, dup3) = sqlb.btree.index_insert(mut store, root, r1, true, [])?
+        assert dup3 is .None
+        // The tree still holds exactly one key-5 entry.
+        let all = sqlb.btree.index_scan_all(mut store, root, [])?
+        assert all.len() == 1
+        // Delete the holder; the key slot frees for a new rowid.
+        let gone = sqlb.btree.index_delete(mut store, root, r1, [])?
+        assert gone
+        let (_, dup4) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(5), .Int(7)]), true, [])?
+        assert dup4 is .None
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let eq = sqlb.btree.index_find_eq(mut store, root, .Int(5), 0, [])?
+        assert eq.len() == 1
+        assert eq[0].0 == 7
+        // Deleting an absent key is false, and touching nothing keeps the
+        // tree valid.
+        let miss = sqlb.btree.index_delete(mut store, root, sqlb.record.encode([.Int(99), .Int(3)]), [])?
+        assert !miss
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index btree unique allows many NULL keys" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixnull")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixnull.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        // vdbe.c OP_NoConflict: a key with a NULL never conflicts, so a
+        // unique index holds arbitrarily many NULL entries.
+        let i: u64 = 1
+        while i <= 3 {
+            let rec = sqlb.record.encode([.Null, .Int(i.to_i64())])
+            let (r2, dup) = sqlb.btree.index_insert(mut store, root, rec, true, [])?
+            root = r2
+            assert dup is .None
+            i += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let nulls = sqlb.btree.index_find_eq(mut store, root, .Null, 0, [])?
+        assert nulls.len() == 3
+        // Non-NULL duplicates still conflict.
+        let rec1 = sqlb.record.encode([.Int(7), .Int(10)])
+        let (r3, d3) = sqlb.btree.index_insert(mut store, root, rec1, true, [])?
+        root = r3
+        assert d3 is .None
+        let rec2 = sqlb.record.encode([.Int(7), .Int(11)])
+        let (r4, d4) = sqlb.btree.index_insert(mut store, root, rec2, true, [])?
+        root = r4
+        assert d4 is .Some(10)
+        // Re-inserting the identical entry is idempotent.
+        let (r5, d5) = sqlb.btree.index_insert(mut store, root, rec1, true, [])?
+        root = r5
+        assert d5 is .None
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let all = sqlb.btree.index_scan_all(mut store, root, [])?
+        assert all.len() == 4
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index btree overflow keys round-trip and delete" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixovf")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixovf.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        let model: Vec<(i64, Vec<sqlb.value.Value>)> = []
+        let i: u64 = 1
+        while i <= 40 {
+            // ~3KB blob keys: every cell overflows (maxLocalIndex = 1001).
+            let data: Vec<u8> = Vec.filled(3000, (i % 251).to_u8())
+            let a: sqlb.value.Value = .Blob(data)
+            let keys: Vec<sqlb.value.Value> = []
+            keys.push(a)
+            let rec = ixm_rec(keys.clone(), i.to_i64())
+            let (r2, _) = sqlb.btree.index_insert(mut store, root, rec, false, [])?
+            root = r2
+            model = ixm_put(model.view_of(), i.to_i64(), keys, [])
+            i += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let all = sqlb.btree.index_scan_all(mut store, root, [])?
+        assert all.len() == 40
+        // Delete every other entry (interior keys get exercised as the
+        // tree splits and the deletes promote/demote).
+        let k: u64 = 1
+        while k <= 20 {
+            let rid = (2 * k).to_i64()
+            let m: u64 = 0
+            let found = false
+            while m < model.len() {
+                if model[m].0 == rid {
+                    let rec = ixm_rec(model[m].1.clone(), rid)
+                    let gone = sqlb.btree.index_delete(mut store, root, rec, [])?
+                    assert gone
+                    model = ixm_del(model.view_of(), rid)
+                    found = true
+                }
+                m += 1
+            }
+            assert found
+            k += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let all2 = sqlb.btree.index_scan_all(mut store, root, [])?
+        assert all2.len() == model.len()
+        let z: u64 = 0
+        while z < all2.len() {
+            let f = sqlb.record.decode(all2[z].view_of())?
+            assert f[1] is .Int(fr) && fr == model[z].0
+            let cmp = sqlb.value.compare(f[0].clone(), model[z].1[0].clone())
+            assert cmp == .Equal
+            z += 1
+        }
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index DESC orders keys descending, NULLs last, rid-asc ties" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixdesc")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixdesc.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        let ki: Vec<sqlb.btree.KeyCol> = []
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.Binary, desc: true })
+        let kis = ki.view_of()
+        // Hand-built shape mirroring the verified SQLite probe: y before x
+        // (DESC), ties by rowid ascending, NULLs last.
+        let recs: Vec<Vec<u8>> = []
+        recs.push(sqlb.record.encode([.Text("y"), .Int(1)]))
+        recs.push(sqlb.record.encode([.Text("y"), .Int(7)]))
+        recs.push(sqlb.record.encode([.Text("x"), .Int(2)]))
+        recs.push(sqlb.record.encode([.Text("x"), .Int(5)]))
+        recs.push(sqlb.record.encode([.Text("x"), .Int(9)]))
+        recs.push(sqlb.record.encode([.Null, .Int(3)]))
+        recs.push(sqlb.record.encode([.Null, .Int(4)]))
+        let i: u64 = 0
+        while i < recs.len() {
+            let (r2, dup) = sqlb.btree.index_insert(mut store, root, recs[i].clone(), false, kis)?
+            root = r2
+            assert dup is .None
+            i += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        let all = sqlb.btree.index_scan_all(mut store, root, kis)?
+        assert all.len() == 7
+        assert ixrid(all[0].view_of())? == 1
+        assert ixrid(all[1].view_of())? == 7
+        assert ixrid(all[2].view_of())? == 2
+        assert ixrid(all[3].view_of())? == 5
+        assert ixrid(all[4].view_of())? == 9
+        assert ixrid(all[5].view_of())? == 3
+        assert ixrid(all[6].view_of())? == 4
+        let f0 = sqlb.record.decode(all[0].view_of())?
+        assert f0[0] is .Text(t0) && t0 == "y"
+        let f6 = sqlb.record.decode(all[6].view_of())?
+        assert f6[0] is .Null
+        // A second tree with 300 int entries exercises ge mode on DESC
+        // interior pages: the wanted block is the traversal's LEADING block.
+        sqlb.btree.index_free_all(mut store, root)?
+        root = sqlb.btree.index_create(mut store)?
+        let v: i64 = 1
+        while v <= 300 {
+            let rec = sqlb.record.encode([.Int(v), .Int(v)])
+            let (r2, _) = sqlb.btree.index_insert(mut store, root, rec, false, kis)?
+            root = r2
+            v += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        let ges = sqlb.btree.index_scan_ge(mut store, root, .Int(295), 0, kis)?
+        assert ges.len() == 6
+        // Index order is DESC: 300, 299, 298, 297, 296, 295.
+        assert ges[0].0 == 300
+        assert ges[1].0 == 299
+        assert ges[2].0 == 298
+        assert ges[3].0 == 297
+        assert ges[4].0 == 296
+        assert ges[5].0 == 295
+        let eqs = sqlb.btree.index_find_eq(mut store, root, .Int(7), 0, kis)?
+        assert eqs.len() == 1
+        assert eqs[0].0 == 7
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index NOCASE folds ASCII text-text, ties by rowid, unique folds case" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixnc")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixnc.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        let ki: Vec<sqlb.btree.KeyCol> = []
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.NoCase, desc: false })
+        let kis = ki.view_of()
+        // Order verified against SQLite: folded 'aaa' sorts before 'alpha',
+        // case ties (AAA/aaa) by rowid ascending.
+        let recs: Vec<Vec<u8>> = []
+        recs.push(sqlb.record.encode([.Text("alpha"), .Int(10)]))
+        recs.push(sqlb.record.encode([.Text("Bravo"), .Int(11)]))
+        recs.push(sqlb.record.encode([.Text("Charlie"), .Int(12)]))
+        recs.push(sqlb.record.encode([.Text("delta"), .Int(13)]))
+        recs.push(sqlb.record.encode([.Text("echo"), .Int(14)]))
+        recs.push(sqlb.record.encode([.Text("AAA"), .Int(15)]))
+        recs.push(sqlb.record.encode([.Text("aaa"), .Int(16)]))
+        let i: u64 = 0
+        while i < recs.len() {
+            let (r2, dup) = sqlb.btree.index_insert(mut store, root, recs[i].clone(), false, kis)?
+            root = r2
+            assert dup is .None
+            i += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        let all = sqlb.btree.index_scan_all(mut store, root, kis)?
+        assert all.len() == 7
+        assert ixrid(all[0].view_of())? == 15
+        assert ixrid(all[1].view_of())? == 16
+        assert ixrid(all[2].view_of())? == 10
+        assert ixrid(all[3].view_of())? == 11
+        assert ixrid(all[4].view_of())? == 12
+        assert ixrid(all[5].view_of())? == 13
+        assert ixrid(all[6].view_of())? == 14
+        // Equality searches fold too: 'ALPHA' hits alpha, 'aaa' hits both
+        // AAA and aaa.
+        let eqs = sqlb.btree.index_find_eq(mut store, root, .Text("ALPHA"), 0, kis)?
+        assert eqs.len() == 1
+        assert eqs[0].0 == 10
+        let eqs2 = sqlb.btree.index_find_eq(mut store, root, .Text("aaa"), 0, kis)?
+        assert eqs2.len() == 2
+        assert eqs2[0].0 == 15
+        assert eqs2[1].0 == 16
+        // A UNIQUE tree: case variants of one key conflict; the exact entry
+        // re-inserts idempotently; text vs blob does NOT fold (class order).
+        sqlb.btree.index_free_all(mut store, root)?
+        root = sqlb.btree.index_create(mut store)?
+        let (_, d1) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Text("ABC"), .Int(1)]), true, kis)?
+        assert d1 is .None
+        let (_, d2) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Text("abc"), .Int(2)]), true, kis)?
+        assert d2 is .Some(1)
+        let (_, d3) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Text("ABC"), .Int(1)]), true, kis)?
+        assert d3 is .None
+        let (_, d4) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Text("A"), .Int(3)]), true, kis)?
+        assert d4 is .None
+        let ba: Vec<u8> = Vec.filled(1, 65)
+        let (_, d5) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Blob(ba), .Int(4)]), true, kis)?
+        assert d5 is .None
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index composite UNIQUE checks the full key and skips any-NULL keys" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixcomp")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixcomp.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        // UNIQUE(a, b COLLATE NOCASE), a BINARY ASC.
+        let ki: Vec<sqlb.btree.KeyCol> = []
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.Binary, desc: false })
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.NoCase, desc: false })
+        let kis = ki.view_of()
+        // First entry.
+        let (r2, d1) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Text("x"), .Int(1)]), true, kis)?
+        root = r2
+        assert d1 is .None
+        // Same full key under the NOCASE second column: conflict.
+        let (r3, d2) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Text("X"), .Int(2)]), true, kis)?
+        root = r3
+        assert d2 is .Some(1)
+        // Second column differs: no conflict.
+        let (r4, d3) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Text("y"), .Int(3)]), true, kis)?
+        root = r4
+        assert d3 is .None
+        // First column differs: no conflict.
+        let (r5, d4) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(2), .Text("x"), .Int(4)]), true, kis)?
+        root = r5
+        assert d4 is .None
+        // ANY NULL key field skips the check (OP_NoConflict) — duplicates
+        // with a NULL field are all allowed.
+        let (r6, d5) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Null, .Int(5)]), true, kis)?
+        root = r6
+        assert d5 is .None
+        let (r7, d6) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Null, .Int(6)]), true, kis)?
+        root = r7
+        assert d6 is .None
+        let (r8, d7) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Null, .Text("x"), .Int(7)]), true, kis)?
+        root = r8
+        assert d7 is .None
+        let (r9, d8) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Null, .Text("x"), .Int(8)]), true, kis)?
+        root = r9
+        assert d8 is .None
+        // Idempotent re-insert of the exact entry.
+        let (r10, d9) = sqlb.btree.index_insert(mut store, root, sqlb.record.encode([.Int(1), .Text("x"), .Int(1)]), true, kis)?
+        root = r10
+        assert d9 is .None
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        let all = sqlb.btree.index_scan_all(mut store, root, kis)?
+        // rids 1,3,4,5,6,7,8: the (1,'X',2) conflict and the idempotent
+        // (1,'x',1) re-insert added nothing.
+        assert all.len() == 7
+        sqlb.store.Store.close(move store)?
+    }
+}
+
+test "index mixed DESC/ASC orders per column" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixmix")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixmix.db")
+        let store = sqlb.store.Store.open(path)?
+        let root = sqlb.btree.index_create(mut store)?
+        // (a DESC, b ASC) — verified against SQLite: first column descending,
+        // ties by the second column ascending, then rowid ascending.
+        let ki: Vec<sqlb.btree.KeyCol> = []
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.Binary, desc: true })
+        ki.push(sqlb.btree.KeyCol { coll: sqlb.btree.CollKind.Binary, desc: false })
+        let kis = ki.view_of()
+        let recs: Vec<Vec<u8>> = []
+        recs.push(sqlb.record.encode([.Int(5), .Text("a"), .Int(1)]))
+        recs.push(sqlb.record.encode([.Int(5), .Text("b"), .Int(2)]))
+        recs.push(sqlb.record.encode([.Int(5), .Text("a"), .Int(3)]))
+        recs.push(sqlb.record.encode([.Int(3), .Text("z"), .Int(4)]))
+        recs.push(sqlb.record.encode([.Int(5), .Text("a"), .Int(5)]))
+        let i: u64 = 0
+        while i < recs.len() {
+            let (r2, dup) = sqlb.btree.index_insert(mut store, root, recs[i].clone(), false, kis)?
+            root = r2
+            assert dup is .None
+            i += 1
+        }
+        assert sqlb.btree.index_check_invariants(mut store, root, kis)?
+        let all = sqlb.btree.index_scan_all(mut store, root, kis)?
+        assert all.len() == 5
+        assert ixrid(all[0].view_of())? == 1
+        assert ixrid(all[1].view_of())? == 3
+        assert ixrid(all[2].view_of())? == 5
+        assert ixrid(all[3].view_of())? == 2
+        assert ixrid(all[4].view_of())? == 4
+        sqlb.store.Store.close(move store)?
+    }
+}

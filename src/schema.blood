@@ -1,0 +1,939 @@
+namespace sqlb.schema
+
+// The sqlite_master layer, after src/build.c's schema handling.
+//
+// sqlite_master is a table b-tree rooted at page 1 (always — both real
+// SQLite and sqlb put it there); its rows are
+//   [type, name, tbl_name, rootpage, sql]
+// with rowids allocated as max+1 (the same rule build.c uses when it
+// "allocates the record number for the table entry ... now"). The schema
+// cookie in the file header (offset 40) changes on every schema mutation;
+// reload re-reads the tables when the on-disk cookie differs from the
+// cached one.
+//
+// Rowid-alias resolution mirrors sqlite3AddPrimaryKey (build.c:1816) and
+// the COLTYPE_INTEGER classification (build.c:1516): a table has at most
+// one PRIMARY KEY (column-level or table-level, never both); it becomes
+// the rowid alias exactly when it names one column whose declared type's
+// first word is precisely "INTEGER" (case-insensitive — "INT"/"BIGINT" do
+// not qualify) and the key is not DESC.
+//
+// v1 constraint enforcement: the rowid alias is enforced by the b-tree
+// itself (rowid = key). UNIQUE and PRIMARY KEY constraints are enforced
+// through the autoindexes derived from the CREATE TABLE (composite keys
+// included); NOT NULL is parsed, stored, and reported by PRAGMA table_info
+// but not enforced on writes; INSERT with a duplicate rowid replaces the
+// row (OR REPLACE semantics) rather than failing.
+
+@derive(Eq, Show)
+pub enum SchemaError {
+    Malformed { what: str }
+    TableExists { name: str }
+    NoSuchTable { name: str }
+    IndexExists { name: str }
+    NoSuchIndex { name: str }
+    UniqueConstraint { cols: str }
+    Unsupported { what: str }
+}
+
+@derive(Eq)
+pub struct Column {
+    name: str
+    declared: str
+    affinity: sqlb.value.Affinity
+    not_null: bool
+    primary_key: bool
+    pk_desc: bool
+    unique: bool
+    is_rowid_alias: bool
+    /// The column's COLLATE name as declared ("" = BINARY). Index columns
+    /// inherit it when their own COLLATE is absent.
+    collate: str
+}
+
+@derive(Eq)
+pub struct Table {
+    name: str
+    rootpgno: u64
+    columns: Vec<Column>
+    rowid_alias: i64
+    sql: str
+}
+
+/// A schema index (an 'index' row of sqlite_master). `cols` carries the
+/// sortlist with each column's effective collation baked in (a COLLATE-less
+/// column inherited its table column's; "" = BINARY), its DESC flag, and
+/// the expression marker. `partial` marks a WHERE-filtered index — v1
+/// maintains it over ALL rows (a safe superset; the executor re-filters).
+/// `sql` is "" for autoindexes (their master row stores NULL).
+@derive(Eq)
+pub struct Index {
+    name: str
+    table: str
+    rootpgno: u64
+    unique: bool
+    partial: bool
+    cols: Vec<sqlb.parser.IndexCol>
+    sql: str
+}
+
+@derive(Eq)
+pub struct Schema {
+    cookie: u64
+    tables: Vec<Table>
+    indexes: Vec<Index>
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+/// The declared type's first word, lowercased. SQLite classifies types by
+/// their first word against a fixed table of standard names, so the
+/// rowid-alias check ("INTEGER" exactly) works on the first word alone.
+priv fn first_word_lower(declared: str) -> str {
+    let lower = std.text.ascii_lower_str(declared)
+    let out = std.bytes.Bytes.new()
+    let n = lower.len()
+    let i: u64 = 0
+    while i < n && lower.byte(i) != ' ' {
+        let _ = out.push_byte(lower.byte(i))
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_integer_type(declared: str) -> bool {
+    first_word_lower(declared) == "integer"
+}
+
+priv fn find_table(tables: [Table], name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < tables.len() {
+        if std.text.ascii_lower_str(tables[i].name) == want {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// Build the column list and resolve the rowid alias from a parsed
+/// CREATE TABLE. Fails Malformed on a table with no columns, on more than
+/// one primary key, or on a table-level key naming an unknown column.
+priv fn build_columns(ct: sqlb.parser.CreateTable) -> (Vec<Column>, i64) fails { SchemaError } {
+    if ct.columns.len() == 0 {
+        fail SchemaError.Malformed { what: "table with no columns" }
+    }
+    let columns: Vec<Column> = []
+    for cd in ct.columns {
+        columns.push(Column {
+            name: cd.name.clone(),
+            declared: cd.declared.clone(),
+            affinity: sqlb.value.affinity_of(cd.declared),
+            not_null: cd.not_null,
+            primary_key: cd.primary_key,
+            pk_desc: cd.pk_desc,
+            unique: cd.unique,
+            is_rowid_alias: false,
+            collate: cd.collate.clone(),
+        })
+    }
+    // At most one primary key: column-level flags plus table-level keys.
+    let pk_idx: i64 = -1
+    let pk_desc = false
+    let pk_seen = false
+    let i: u64 = 0
+    while i < columns.len() {
+        if columns[i].primary_key {
+            if pk_seen {
+                fail SchemaError.Malformed { what: "more than one primary key" }
+            }
+            pk_idx = i.to_i64()
+            pk_desc = columns[i].pk_desc
+            pk_seen = true
+        }
+        i += 1
+    }
+    for tc in ct.constraints {
+        if tc is .PrimaryKey { cols } {
+            if cols.len() == 0 {
+                fail SchemaError.Malformed { what: "PRIMARY KEY with no columns" }
+            }
+            let cname = cols[0].col.clone()
+            let want = std.text.ascii_lower_str(cname)
+            let j: i64 = -1
+            let k: u64 = 0
+            while k < columns.len() {
+                if std.text.ascii_lower_str(columns[k].name) == want {
+                    j = k.to_i64()
+                }
+                k += 1
+            }
+            if j < 0 {
+                fail SchemaError.Malformed { what: "PRIMARY KEY column not found: ${cname}" }
+            }
+            if pk_seen {
+                fail SchemaError.Malformed { what: "more than one primary key" }
+            }
+            pk_seen = true
+            if cols.len() == 1 {
+                pk_idx = j
+                pk_desc = cols[0].desc
+            }
+            // A composite key is never a rowid alias; its uniqueness is
+            // enforced by the autoindex the schema layer derives from this
+            // constraint. v1 does not enforce NOT NULL on PK members.
+        }
+    }
+    let rowid_alias: i64 = -1
+    if pk_idx >= 0 && !pk_desc && is_integer_type(columns[pk_idx.to_u64()].declared) {
+        rowid_alias = pk_idx
+        let c2 = columns[pk_idx.to_u64()].clone()
+        c2.is_rowid_alias = true
+        columns[pk_idx.to_u64()] = c2
+    }
+    (columns, rowid_alias)
+}
+
+// ---------------------------------------------------------------------------
+// indexes
+// ---------------------------------------------------------------------------
+
+/// Bake each index column's effective collation: a COLLATE-less column
+/// inherits its table column's COLLATE ("" stays "" = BINARY). Expression
+/// items pass through untouched. Fails Malformed on a column the table does
+/// not have.
+priv fn resolve_index_cols(cols: [sqlb.parser.IndexCol], columns: [Column]) -> Vec<sqlb.parser.IndexCol> fails { SchemaError } {
+    let out: Vec<sqlb.parser.IndexCol> = []
+    for ic in cols {
+        if ic.expr {
+            out.push(ic.clone())
+            continue
+        }
+        let j: i64 = -1
+        let want = std.text.ascii_lower_str(ic.col)
+        let k: u64 = 0
+        while k < columns.len() {
+            if std.text.ascii_lower_str(columns[k].name) == want {
+                j = k.to_i64()
+            }
+            k += 1
+        }
+        if j < 0 {
+            fail SchemaError.Malformed { what: "no such column: ${ic.col}" }
+        }
+        let eff = if ic.collate.is_empty() { columns[j.to_u64()].collate.clone() } else { ic.collate.clone() }
+        out.push(sqlb.parser.IndexCol { col: ic.col.clone(), collate: eff, desc: ic.desc, expr: false })
+    }
+    out
+}
+
+/// The KeyInfo for DML on an index: each column's collation (the resolved
+/// name — "nocase" case-insensitively is NOCASE, anything else is BINARY;
+/// sqlb has no application-defined collations, so unknown names such as
+/// RTRUE degrade to BINARY) and its DESC flag. Expression columns carry
+/// their written flags but are never maintained or narrowed on (v1).
+pub fn index_keyinfo(ix: Index) -> Vec<sqlb.btree.KeyCol> {
+    let out: Vec<sqlb.btree.KeyCol> = []
+    for ic in ix.cols {
+        let coll = if std.text.ascii_lower_str(ic.collate) == "nocase" {
+            sqlb.btree.CollKind.NoCase
+        } else {
+            sqlb.btree.CollKind.Binary
+        }
+        out.push(sqlb.btree.KeyCol { coll: coll, desc: ic.desc })
+    }
+    out
+}
+
+/// The indices of every index on `table` (case-insensitive), in master
+/// order.
+pub fn table_indexes(schema: Schema, table: str) -> Vec<u64> {
+    let want = std.text.ascii_lower_str(table)
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < schema.indexes.len() {
+        if std.text.ascii_lower_str(schema.indexes[i].table) == want {
+            out.push(i)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The index of `name` in the schema's index list, or none. SQLite matches
+/// index names case-insensitively; so does this.
+pub fn find_index(schema: Schema, name: str) -> Option<u64> {
+    let want = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < schema.indexes.len() {
+        if std.text.ascii_lower_str(schema.indexes[i].name) == want {
+            return .Some(i)
+        }
+        i += 1
+    }
+    return .None
+}
+
+/// "t.a, t.b" — the UNIQUE constraint message's column list (each column
+/// prefixed with its table name, comma-joined, as sqlite3's error reports).
+pub fn index_cols_str(ix: Index) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ix.cols.len() {
+        if i > 0 {
+            let _ = out.push_str(", ")
+        }
+        let _ = out.push_str("${ix.table}.${ix.cols[i].col}")
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// One autoindex derived from a CREATE TABLE: always UNIQUE, already
+/// numbered and collation-baked.
+@derive(Eq)
+priv struct AutoIndex {
+    name: str
+    cols: Vec<sqlb.parser.IndexCol>
+}
+
+/// Derive the autoindexes a CREATE TABLE implies (build.c's constraint
+/// flow): column constraints in column order first, then table constraints
+/// in written order (the grammar forbids column definitions after table
+/// constraints). UNIQUE always creates one — even on a rowid-alias column;
+/// PRIMARY KEY creates one unless it is the single-column INTEGER rowid
+/// alias (not DESC), which needs no index. Candidates duplicating an
+/// earlier one — same column list and same resolved collations
+/// (case-insensitive), sort order ignored — are suppressed (build.c's
+/// duplicate-index check). Survivors are numbered
+/// sqlite_autoindex_<table>_<n>, n = 1..k.
+priv fn derive_autoindexes(ct: sqlb.parser.CreateTable, columns: [Column]) -> Vec<AutoIndex> fails { SchemaError } {
+    let cand: Vec<Vec<sqlb.parser.IndexCol>> = []
+    // Column constraints, in column order.
+    for cd in ct.columns {
+        if cd.unique {
+            let c: Vec<sqlb.parser.IndexCol> = []
+            c.push(sqlb.parser.IndexCol { col: cd.name.clone(), collate: cd.collate.clone(), desc: false, expr: false })
+            cand.push(c)
+        }
+        if cd.primary_key {
+            // The single-column INTEGER rowid alias needs no index.
+            if is_integer_type(cd.declared) && !cd.pk_desc {
+                continue
+            }
+            let c: Vec<sqlb.parser.IndexCol> = []
+            c.push(sqlb.parser.IndexCol { col: cd.name.clone(), collate: cd.collate.clone(), desc: cd.pk_desc, expr: false })
+            cand.push(c)
+        }
+    }
+    // Table constraints, in written order.
+    for tc in ct.constraints {
+        if tc is .Unique { cols } {
+            cand.push(cols.clone())
+        }
+        if tc is .PrimaryKey { cols } {
+            if cols.len() == 1 {
+                let want = std.text.ascii_lower_str(cols[0].col)
+                let j: i64 = -1
+                let k: u64 = 0
+                while k < columns.len() {
+                    if std.text.ascii_lower_str(columns[k].name) == want {
+                        j = k.to_i64()
+                    }
+                    k += 1
+                }
+                if j >= 0 && is_integer_type(columns[j.to_u64()].declared) && !cols[0].desc {
+                    continue
+                }
+            }
+            cand.push(cols.clone())
+        }
+    }
+    // Bake collate inheritance, dedup, and number the survivors.
+    let out: Vec<AutoIndex> = []
+    let resolved: Vec<Vec<sqlb.parser.IndexCol>> = []
+    for c in cand {
+        let rc = resolve_index_cols(c.view_of(), columns)?
+        let dup = false
+        let r: u64 = 0
+        while r < resolved.len() {
+            let prev = resolved[r].clone()
+            if prev.len() != rc.len() {
+                r += 1
+                continue
+            }
+            let same = true
+            let z: u64 = 0
+            while z < rc.len() {
+                let a = std.text.ascii_lower_str(prev[z].col)
+                let b = std.text.ascii_lower_str(rc[z].col)
+                let ca = std.text.ascii_lower_str(prev[z].collate)
+                let cb = std.text.ascii_lower_str(rc[z].collate)
+                if a != b || ca != cb {
+                    // Sort order (desc) is deliberately NOT compared.
+                    same = false
+                }
+                z += 1
+            }
+            if same {
+                dup = true
+            }
+            r += 1
+        }
+        if !dup {
+            resolved.push(rc.clone())
+            let n = (out.len() + 1).to_i64()
+            out.push(AutoIndex {
+                name: "sqlite_autoindex_${ct.name}_${n}",
+                cols: rc,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// public API
+// ---------------------------------------------------------------------------
+
+/// The index of `name` in the schema's table list, or none. SQLite matches
+/// table names case-insensitively; so does this.
+pub fn find(schema: Schema, name: str) -> Option<u64> {
+    find_table(schema.tables.view_of(), name)
+}
+
+/// A freshly created file has a zero-filled page 1; real SQLite writes a
+/// proper empty-leaf b-tree header there. Materialize it when missing so
+/// foreign tools and check_invariants see a valid page. Idempotent.
+pub fn ensure_schema_root(mut store: sqlb.store.Store) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError } {
+    let page = sqlb.store.Store.read_page(mut store, 1)?
+    let flags = page[100]
+    if flags != 0x0d && flags != 0x05 {
+        let ps = sqlb.store.Store.page_size(store)
+        // Bytes 0..99 are the file header; Store.commit patches them from
+        // its in-memory header state on every commit.
+        page[100] = 0x0d
+        page[101] = 0
+        page[102] = 0
+        page[103] = 0
+        page[104] = 0
+        page[105] = ((ps >> 8) & 0xff).to_u8()
+        page[106] = (ps & 0xff).to_u8()
+        page[107] = 0
+        sqlb.store.Store.write_page(mut store, 1, page)?
+    }
+}
+
+/// Read the schema: scan sqlite_master (page 1) and re-parse every table's
+/// and explicit index's sql text through the same parser the CLI uses, so
+/// databases written by real SQLite load through this path unchanged.
+/// Autoindex rows (sql = NULL) are re-derived from their table's sql and
+/// picked by the number in their name. View/trigger rows are skipped in v1.
+pub fn load(mut store: sqlb.store.Store) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, SchemaError } {
+    ensure_schema_root(mut store)?
+    let cookie = sqlb.store.Store.schema_cookie(store)
+    let rows = sqlb.btree.scan_all(mut store, 1)?
+    let tables: Vec<Table> = []
+    let indexes: Vec<Index> = []
+    for row in rows {
+        let rec = row.1.clone()
+        let fields = sqlb.record.decode(rec.view_of())?
+        if fields.len() != 5 {
+            fail SchemaError.Malformed { what: "sqlite_master row without 5 columns" }
+        }
+        let f_type = fields[0].clone()
+        let f_name = fields[1].clone()
+        let f_tbl = fields[2].clone()
+        let f_root = fields[3].clone()
+        let f_sql = fields[4].clone()
+        let type_s: str = ""
+        let name_s: str = ""
+        let tbl_s: str = ""
+        let sql_s: str = ""
+        let rootpgno: u64 = 0
+        if f_type is .Text(t) {
+            type_s = t.clone()
+        }
+        if f_name is .Text(t) {
+            name_s = t.clone()
+        }
+        if f_tbl is .Text(t) {
+            tbl_s = t.clone()
+        }
+        if f_sql is .Text(t) {
+            sql_s = t.clone()
+        }
+        if f_root is .Int(i) {
+            rootpgno = i.to_u64()
+        }
+        if type_s == "table" {
+            if rootpgno == 0 {
+                fail SchemaError.Malformed { what: "sqlite_master row with rootpage 0" }
+            }
+            let sqlv = std.bytes.of_str(sql_s)
+            let stmt = sqlb.parser.parse_one(sqlv.view_of())?
+            if stmt is .CreateTable(ct) {
+                if ct.without_rowid {
+                    // A WITHOUT ROWID table keys its b-tree cells by the
+                    // PK's blob key instead of a rowid; sqlb's table b-tree
+                    // is rowid-only and would silently misparse the leaves.
+                    fail SchemaError.Unsupported { what: "WITHOUT ROWID" }
+                }
+                let built = build_columns(ct)?
+                let cols = built.0
+                let alias = built.1
+                tables.push(Table {
+                    name: name_s,
+                    rootpgno: rootpgno,
+                    columns: cols,
+                    rowid_alias: alias,
+                    sql: sql_s,
+                })
+            } else {
+                fail SchemaError.Malformed { what: "sqlite_master sql is not a CREATE TABLE" }
+            }
+        } else if type_s == "index" {
+            if rootpgno == 0 {
+                fail SchemaError.Malformed { what: "index row with rootpage 0" }
+            }
+            // The table row always precedes its index rows (the max+1
+            // chaining), so the target table is already in `tables`.
+            let tix = find_table(tables.view_of(), tbl_s)
+            if tix is .None {
+                fail SchemaError.Malformed { what: "index ${name_s} references missing table ${tbl_s}" }
+            }
+            let tbl = tables[tix ?? 0].clone()
+            let unique = false
+            let partial = false
+            let cols: Vec<sqlb.parser.IndexCol> = []
+            if f_sql is .Text(_) {
+                // Explicit CREATE INDEX: parse the verbatim sql.
+                let sqlv = std.bytes.of_str(sql_s)
+                let stmt = sqlb.parser.parse_one(sqlv.view_of())?
+                if stmt is .CreateIndex(ci) {
+                    unique = ci.unique
+                    partial = ci.partial
+                    cols = resolve_index_cols(ci.cols.view_of(), tbl.columns.view_of())?
+                } else {
+                    fail SchemaError.Malformed { what: "sqlite_master sql is not a CREATE INDEX" }
+                }
+            } else if f_sql is .Null {
+                // Autoindex: re-derive from the table's sql and take the
+                // n-th survivor, n from the number in the name.
+                let tbl_sql = tables[tix ?? 0].sql.clone()
+                let sqlv = std.bytes.of_str(tbl_sql)
+                let stmt = sqlb.parser.parse_one(sqlv.view_of())?
+                if stmt is .CreateTable(tct) {
+                    let ais = derive_autoindexes(tct, tbl.columns.view_of())?
+                    let n = autoindex_suffix(name_s)?
+                    if n < 1 || n > ais.len().to_i64() {
+                        fail SchemaError.Malformed { what: "autoindex ${name_s} out of range" }
+                    }
+                    let pick = ais[n.to_u64() - 1].clone()
+                    unique = true
+                    partial = false
+                    cols = pick.cols
+                } else {
+                    fail SchemaError.Malformed { what: "autoindex's table sql is not a CREATE TABLE" }
+                }
+            } else {
+                fail SchemaError.Malformed { what: "index row with non-text, non-null sql" }
+            }
+            indexes.push(Index {
+                name: name_s,
+                table: tbl_s,
+                rootpgno: rootpgno,
+                unique: unique,
+                partial: partial,
+                cols: cols,
+                sql: sql_s,
+            })
+        }
+        // Views and triggers exist in real databases but v1 skips them.
+    }
+    Schema { cookie: cookie, tables: tables, indexes: indexes }
+}
+
+/// The n of sqlite_autoindex_<table>_<n>: the trailing digit run of the
+/// name. Fails Malformed when the name ends without digits.
+priv fn autoindex_suffix(name: str) -> i64 fails { SchemaError } {
+    let len = name.len()
+    let s: u64 = len
+    while s > 0 {
+        let b = name.byte(s - 1)
+        if b >= '0' && b <= '9' {
+            s -= 1
+            continue
+        }
+        break
+    }
+    if s == len {
+        fail SchemaError.Malformed { what: "autoindex name without a number: ${name}" }
+    }
+    let v: i64 = 0
+    let i: u64 = s
+    while i < len {
+        v = v * 10 + (name.byte(i) - '0').to_i64()
+        i += 1
+    }
+    v
+}
+
+/// Re-read the schema when the on-disk cookie differs from the cached one;
+/// otherwise return it unchanged.
+pub fn reload(mut store: sqlb.store.Store, move schema: Schema) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, SchemaError } {
+    let cookie = sqlb.store.Store.schema_cookie(store)
+    if cookie == schema.cookie {
+        return schema
+    }
+    return load(mut store)?
+}
+
+/// CREATE TABLE: allocate the table's b-tree root, write the sqlite_master
+/// row (with the caller's sql text, exactly as SQLite stores it), bump the
+/// schema cookie, and update the cache. `sql` is what goes into
+/// sqlite_master; `ct` is its parsed form.
+pub fn create_table(mut store: sqlb.store.Store, move schema: Schema, ct: sqlb.parser.CreateTable, sql: str) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, SchemaError } {
+    if ct.without_rowid {
+        fail SchemaError.Unsupported { what: "WITHOUT ROWID" }
+    }
+    let existing = find_table(schema.tables.view_of(), ct.name)
+    if existing is .Some(_) {
+        if !ct.if_not_exists {
+            fail SchemaError.TableExists { name: ct.name.clone() }
+        }
+        // IF NOT EXISTS over an existing table is a no-op.
+        return schema
+    }
+    let built = build_columns(ct)?
+    let cols = built.0
+    let alias = built.1
+    let rootpgno = sqlb.btree.create(mut store)?
+    // sqlite_master rowids follow the max+1 rule (build.c allocates the
+    // record number at CREATE time, before keys are parsed). The table row
+    // takes the next rowid; every autoindex chains after it.
+    let mx = sqlb.btree.max_rowid(mut store, 1)?
+    let base: i64 = if mx is .Some(m) { m + 1 } else { 1 }
+    let rec = sqlb.record.encode([
+        .Text("table"),
+        .Text(ct.name.clone()),
+        .Text(ct.name.clone()),
+        .Int(rootpgno.to_i64()),
+        .Text(sql.clone()),
+    ])
+    // The master b-tree is rooted at page 1, which never changes root.
+    let _ = sqlb.btree.insert(mut store, 1, base, rec)?
+    // Autoindexes: empty trees (a new table has no rows), master rows with
+    // sql = NULL — the columns are re-derived from the table's sql on load.
+    let ais = derive_autoindexes(ct, cols.view_of())?
+    let Schema { cookie, tables, indexes } = schema
+    let kept = tables
+    kept.push(Table {
+        name: ct.name.clone(),
+        rootpgno: rootpgno,
+        columns: cols,
+        rowid_alias: alias,
+        sql: sql.clone(),
+    })
+    let kept_ix = indexes
+    let k: u64 = 0
+    while k < ais.len() {
+        let ai = ais[k].clone()
+        let iroot = sqlb.btree.index_create(mut store)?
+        let irec = sqlb.record.encode([
+            .Text("index"),
+            .Text(ai.name.clone()),
+            .Text(ct.name.clone()),
+            .Int(iroot.to_i64()),
+            .Null,
+        ])
+        let _ = sqlb.btree.insert(mut store, 1, base + (k + 1).to_i64(), irec)?
+        kept_ix.push(Index {
+            name: ai.name,
+            table: ct.name.clone(),
+            rootpgno: iroot,
+            unique: true,
+            partial: false,
+            cols: ai.cols,
+            sql: "",
+        })
+        k += 1
+    }
+    sqlb.store.Store.set_schema_cookie(mut store, cookie + 1)
+    Schema { cookie: cookie + 1, tables: kept, indexes: kept_ix }
+}
+
+/// DROP TABLE: free the table's b-tree pages and every index on it, delete
+/// their sqlite_master rows, bump the cookie, and update the cache.
+pub fn drop_table(mut store: sqlb.store.Store, move schema: Schema, name: str, if_exists: bool) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, SchemaError } {
+    let idx = find_table(schema.tables.view_of(), name)
+    if idx is .None {
+        if if_exists {
+            return schema
+        }
+        fail SchemaError.NoSuchTable { name: name.clone() }
+    }
+    let i = idx ?? 0
+    let tbl = schema.tables[i].clone()
+    // Cascade: every index on the table (its trees and master rows).
+    let want = std.text.ascii_lower_str(name)
+    let drop_ix: Vec<u64> = []
+    let xi: u64 = 0
+    while xi < schema.indexes.len() {
+        if std.text.ascii_lower_str(schema.indexes[xi].table) == want {
+            drop_ix.push(xi)
+        }
+        xi += 1
+    }
+    let d: u64 = 0
+    while d < drop_ix.len() {
+        let ix = schema.indexes[drop_ix[d]].clone()
+        sqlb.btree.index_free_all(mut store, ix.rootpgno)?
+        d += 1
+    }
+    sqlb.btree.free_all(mut store, tbl.rootpgno)?
+    // Find the master rows' rowids: the table row plus every index row on
+    // this table.
+    let rows = sqlb.btree.scan_all(mut store, 1)?
+    let target: i64 = -1
+    let ix_targets: Vec<i64> = []
+    let ri: u64 = 0
+    while ri < rows.len() {
+        let rec = rows[ri].1.clone()
+        let fields = sqlb.record.decode(rec.view_of())?
+        if fields.len() == 5 {
+            let f_type = fields[0].clone()
+            let f_name = fields[1].clone()
+            let f_tbl = fields[2].clone()
+            if f_type is .Text(t) && f_name is .Text(tn) {
+                if t == "table" && std.text.ascii_lower_str(tn) == want && target < 0 {
+                    target = rows[ri].0
+                }
+                if t == "index" && f_tbl is .Text(tt) && std.text.ascii_lower_str(tt) == want {
+                    ix_targets.push(rows[ri].0)
+                }
+            }
+        }
+        ri += 1
+    }
+    if target < 0 {
+        fail SchemaError.Malformed { what: "table row missing from sqlite_master" }
+    }
+    let it: u64 = 0
+    while it < ix_targets.len() {
+        let _ = sqlb.btree.delete(mut store, 1, ix_targets[it])?
+        it += 1
+    }
+    sqlb.btree.delete(mut store, 1, target)?
+    let Schema { cookie, tables, indexes } = schema
+    let kept: Vec<Table> = []
+    let k: u64 = 0
+    while k < tables.len() {
+        if k != i {
+            kept.push(tables[k].clone())
+        }
+        k += 1
+    }
+    let kept_ix: Vec<Index> = []
+    let m: u64 = 0
+    while m < indexes.len() {
+        if std.text.ascii_lower_str(indexes[m].table) != want {
+            kept_ix.push(indexes[m].clone())
+        }
+        m += 1
+    }
+    sqlb.store.Store.set_schema_cookie(mut store, cookie + 1)
+    Schema { cookie: cookie + 1, tables: kept, indexes: kept_ix }
+}
+
+/// CREATE [UNIQUE] INDEX: validate the table, the column names and the
+/// index name against the shared table+index namespace, build the index
+/// b-tree, populate it from the table's rows in rowid order, write the
+/// sqlite_master row (the sql verbatim, as SQLite stores it), bump the
+/// cookie, and update the cache. A UNIQUE violation frees the new tree and
+/// fails — the table itself is untouched (ABORT-only in v1).
+///
+/// Expression indexes are inert placeholders: created empty, never
+/// populated, never maintained, never narrowed on (v1 has no expression
+/// evaluator). Partial (WHERE) indexes are populated over ALL rows — a safe
+/// superset, since range seeks skip the extra entries and the executor
+/// re-filters.
+pub fn create_index(mut store: sqlb.store.Store, move schema: Schema, ci: sqlb.parser.CreateIndex, sql: str) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, SchemaError } {
+    if ci.cols.len() == 0 {
+        fail SchemaError.Malformed { what: "index with no columns" }
+    }
+    let tidx = find_table(schema.tables.view_of(), ci.table)
+    if tidx is .None {
+        fail SchemaError.NoSuchTable { name: ci.table.clone() }
+    }
+    let tbl = schema.tables[tidx ?? 0].clone()
+    // Index names share the table namespace.
+    if find_table(schema.tables.view_of(), ci.name) is .Some(_) || find_index(schema, ci.name) is .Some(_) {
+        if ci.if_not_exists {
+            // IF NOT EXISTS over an existing index is a no-op.
+            return schema
+        }
+        fail SchemaError.IndexExists { name: ci.name.clone() }
+    }
+    let cols = resolve_index_cols(ci.cols.view_of(), tbl.columns.view_of())?
+    let has_expr = false
+    let e: u64 = 0
+    while e < cols.len() {
+        if cols[e].expr {
+            has_expr = true
+        }
+        e += 1
+    }
+    let rootpgno = sqlb.btree.index_create(mut store)?
+    if !has_expr {
+        // Populate in rowid order. The key field for a column is the value
+        // already stored for it — INSERT applied the column's affinity, and
+        // a Python-written database did the same, so copying the field
+        // preserves the index key's type exactly.
+        let cidx: Vec<i64> = []
+        let k0: u64 = 0
+        while k0 < cols.len() {
+            cidx.push(find_column(tbl, cols[k0].col))
+            k0 += 1
+        }
+        let ki = index_keyinfo(Index {
+            name: ci.name.clone(),
+            table: ci.table.clone(),
+            rootpgno: rootpgno,
+            unique: ci.unique,
+            partial: ci.partial,
+            cols: cols.clone(),
+            sql: sql.clone(),
+        })
+        let kis = ki.view_of()
+        let rows = sqlb.btree.scan_all(mut store, tbl.rootpgno)?
+        let ri: u64 = 0
+        while ri < rows.len() {
+            let rowid = rows[ri].0
+            let fields = sqlb.record.decode(rows[ri].1.view_of())?
+            let vals: Vec<sqlb.value.Value> = []
+            let k: u64 = 0
+            while k < cols.len() {
+                let j = cidx[k]
+                if j >= 0 && j.to_u64() < fields.len() {
+                    vals.push(fields[j.to_u64()].clone())
+                } else {
+                    // A record shorter than the schema (a Python database
+                    // with a VIRTUAL generated column): the missing slots
+                    // read as NULL.
+                    vals.push(.Null)
+                }
+                k += 1
+            }
+            vals.push(.Int(rowid))
+            let rec = sqlb.record.encode(vals.view_of())
+            let (r2, dup) = sqlb.btree.index_insert(mut store, rootpgno, rec, ci.unique, kis)?
+            rootpgno = r2
+            if dup is .Some(_) {
+                // The conflict is in the NEW tree only — free it and fail;
+                // the table keeps its old state.
+                sqlb.btree.index_free_all(mut store, rootpgno)?
+                fail SchemaError.UniqueConstraint { cols: index_cols_str(Index {
+                    name: ci.name.clone(),
+                    table: ci.table.clone(),
+                    rootpgno: rootpgno,
+                    unique: ci.unique,
+                    partial: ci.partial,
+                    cols: cols.clone(),
+                    sql: sql.clone(),
+                }) }
+            }
+            ri += 1
+        }
+    }
+    // The master row: sql verbatim (autoindexes store NULL; explicit ones
+    // store their text). Rowid = the current max + 1.
+    let mx = sqlb.btree.max_rowid(mut store, 1)?
+    let next: i64 = if mx is .Some(m) { m + 1 } else { 1 }
+    let rec = sqlb.record.encode([
+        .Text("index"),
+        .Text(ci.name.clone()),
+        .Text(ci.table.clone()),
+        .Int(rootpgno.to_i64()),
+        .Text(sql.clone()),
+    ])
+    let _ = sqlb.btree.insert(mut store, 1, next, rec)?
+    let Schema { cookie, tables, indexes } = schema
+    let kept_ix = indexes
+    kept_ix.push(Index {
+        name: ci.name.clone(),
+        table: ci.table.clone(),
+        rootpgno: rootpgno,
+        unique: ci.unique,
+        partial: ci.partial,
+        cols: cols,
+        sql: sql.clone(),
+    })
+    sqlb.store.Store.set_schema_cookie(mut store, cookie + 1)
+    Schema { cookie: cookie + 1, tables: tables, indexes: kept_ix }
+}
+
+/// DROP INDEX: free the index's b-tree pages, delete its sqlite_master row,
+/// bump the cookie, and update the cache.
+pub fn drop_index(mut store: sqlb.store.Store, move schema: Schema, name: str, if_exists: bool) -> Schema needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, SchemaError } {
+    let idx = find_index(schema, name)
+    if idx is .None {
+        if if_exists {
+            return schema
+        }
+        fail SchemaError.NoSuchIndex { name: name.clone() }
+    }
+    let i = idx ?? 0
+    let ix = schema.indexes[i].clone()
+    sqlb.btree.index_free_all(mut store, ix.rootpgno)?
+    // Find the master row's rowid by index name.
+    let rows = sqlb.btree.scan_all(mut store, 1)?
+    let want = std.text.ascii_lower_str(name)
+    let target: i64 = -1
+    let ri: u64 = 0
+    while ri < rows.len() && target < 0 {
+        let rec = rows[ri].1.clone()
+        let fields = sqlb.record.decode(rec.view_of())?
+        if fields.len() == 5 {
+            let f_type = fields[0].clone()
+            let f_name = fields[1].clone()
+            if f_type is .Text(t) && f_name is .Text(tn) {
+                if t == "index" && std.text.ascii_lower_str(tn) == want {
+                    target = rows[ri].0
+                }
+            }
+        }
+        ri += 1
+    }
+    if target < 0 {
+        fail SchemaError.Malformed { what: "index row missing from sqlite_master" }
+    }
+    sqlb.btree.delete(mut store, 1, target)?
+    let Schema { cookie, tables, indexes } = schema
+    let kept_ix: Vec<Index> = []
+    let k: u64 = 0
+    while k < indexes.len() {
+        if k != i {
+            kept_ix.push(indexes[k].clone())
+        }
+        k += 1
+    }
+    sqlb.store.Store.set_schema_cookie(mut store, cookie + 1)
+    Schema { cookie: cookie + 1, tables: tables, indexes: kept_ix }
+}
+
+/// The column index of `name` in `tbl` (case-insensitive), or -1.
+priv fn find_column(tbl: Table, name: str) -> i64 {
+    let want = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < tbl.columns.len() {
+        if std.text.ascii_lower_str(tbl.columns[i].name) == want {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    return -1
+}

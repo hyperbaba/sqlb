@@ -1,0 +1,132 @@
+namespace sqlb.varint
+
+// Format vectors quoted from vendor/sqlite-src-3500000/src/btreeInt.h.
+
+/// The production encoder (put_into) into a fresh vector, for the tests.
+priv fn enc_of(v: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let _ = put_into(v, mut b)
+    b.into_vec()
+}
+
+test "decodes documented vectors" {
+    let d1 = get([0x00], 0)?
+    assert d1.value == 0x00 && d1.size == 1
+    let d2 = get([0x7f], 0)?
+    assert d2.value == 0x7f && d2.size == 1
+    let d3 = get([0x81, 0x00], 0)?
+    assert d3.value == 0x80 && d3.size == 2
+    let d4 = get([0x82, 0x00], 0)?
+    assert d4.value == 0x100 && d4.size == 2
+    // Non-canonical but accepted, exactly like sqlite3GetVarint.
+    let d5 = get([0x80, 0x7f], 0)?
+    assert d5.value == 0x7f && d5.size == 2
+    let d6 = get([0x81, 0x91, 0xd1, 0xac, 0x78], 0)?
+    assert d6.value == 0x12345678 && d6.size == 5
+    let d7 = get([0x81, 0x81, 0x81, 0x81, 0x01], 0)?
+    assert d7.value == 0x10204081 && d7.size == 5
+}
+
+test "encodes documented vectors" {
+    assert enc_of(0x00) == [0x00]
+    assert enc_of(0x7f) == [0x7f]
+    assert enc_of(0x80) == [0x81, 0x00]
+    assert enc_of(0x100) == [0x82, 0x00]
+    assert enc_of(0x12345678) == [0x81, 0x91, 0xd1, 0xac, 0x78]
+    assert enc_of(0x10204081) == [0x81, 0x81, 0x81, 0x81, 0x01]
+    // The 9-byte form for values >= 2^56 (putVarint64 special case):
+    // groups of v>>8 most-significant first, then the full low byte.
+    assert enc_of(0x0100000000000000) == [0x80, 0xc0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]
+    assert enc_of(0xffffffffffffffff) == [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+}
+
+test "len agrees with put_into" {
+    let cases: [u64; 15] = [0x0000000000000000, 0x000000000000007f, 0x0000000000000080,
+              0x0000000000003fff, 0x0000000000004000, 0x00000000ffffffff,
+              0x000000ffffffffff, 0x00ffffffffffffff, 0x00ffffffffffffff,
+              0x0100000000000000, 0x0123456789abcdef, 0x7fffffffffffffff,
+              0x8000000000000000, 0xfffffffffffffff9, 0xffffffffffffffff]
+    for v in cases {
+        assert enc_of(v).len() == len(v)
+    }
+}
+
+test "roundtrips boundary values" {
+    let cases: [u64; 20] = [0, 1, 0x7e, 0x7f, 0x80, 0x81, 0x3fff, 0x4000,
+        0x7fffffff, 0x80000000, 0xffffffff, 0x100000000, 0xffffffffff,
+        0xffffffffffff, 0x00ffffffffffffff, 0x0100000000000000,
+        0x0123456789abcdef, 0x7fffffffffffffff, 0x8000000000000000,
+        0xffffffffffffffff]
+    for v in cases {
+        let enc = enc_of(v)
+        let d = get(enc, 0)?
+        assert d.value == v
+        assert d.size == enc.len()
+        assert d.size == len(v)
+    }
+}
+
+test "roundtrips every small value" {
+    for v in 0..50000 {
+        let enc = enc_of(v)
+        let d = get(enc, 0)?
+        assert d.value == v && d.size == len(v)
+    }
+}
+
+test "decodes at an offset" {
+    let buf: [u8; 7] = [0xaa, 0x81, 0x91, 0xd1, 0xac, 0x78, 0xbb]
+    let d = get(buf, 1)?
+    assert d.value == 0x12345678 && d.size == 5
+}
+
+test "truncated input fails" {
+    let r = try get([0x81, 0x91], 0)
+    assert r.is_err()
+    let r2 = try get([], 0)
+    assert r2.is_err()
+    // A complete varint right at the buffer end is fine.
+    let d = get([0x81, 0x00], 0)?
+    assert d.value == 0x80
+}
+
+test "varint roundtrip fuzz" {
+    verify.property(seed: 20261231, trials: 5000) { mut t =>
+        let v = t.draw<u64>()
+        let enc = enc_of(v)
+        let d = get(enc, 0)?
+        d.value == v && d.size == len(v) && enc.len() == len(v)
+    }
+}
+
+test "decoder never traps on random bytes" {
+    // xorshift64-driven junk: every decode must answer Ok or Truncated,
+    // never panic or read out of bounds (the C original would segfault).
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let round: u64 = 0
+    while round < 50000 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        let buf = std.bytes.Bytes.new()
+        let n = 1 + seed % 12
+        let k: u64 = 0
+        while k < n {
+            seed ^= seed << 13
+            seed ^= seed >> 7
+            seed ^= seed << 17
+            buf.push_byte((seed & 0xff).to_u8())
+            k += 1
+        }
+        let off = seed % (buf.len() + 1)
+        let r = try get(buf.view_of(), off)
+        if r is .Ok(d) {
+            assert d.size <= buf.len() - off
+        } else {
+            // Truncated is only possible past the end, or when the first
+            // byte of the varint still had its continuation bit set.
+            assert off >= buf.len() || (buf.view_of()[off] & 128) != 0
+        }
+        round += 1
+    }
+}

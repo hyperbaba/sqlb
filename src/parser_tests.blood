@@ -1,0 +1,305 @@
+namespace sqlb.parser
+
+// Parser tests: expected ASTs are written out in full so a grammar drift
+// shows up as a mismatch, plus the real sqlite_master SQL shape and a
+// random-bytes robustness sweep.
+
+priv fn iv(v: i64) -> Expr { .Literal(.Int(v)) }
+
+test "select star with a where clause" {
+    let s = parse_one("SELECT * FROM t WHERE x = 5;")?
+    assert s == .Select(SelectStmt {
+        columns: [.Star],
+        table: "t",
+        where: .Some(.Cmp(.Eq, .Column("x"), iv(5))),
+        order: .None,
+        limit: .None,
+        offset: .None,
+    })
+}
+
+test "select columns with order by, limit and offset" {
+    let s = parse_one("SELECT id, name FROM t ORDER BY name DESC LIMIT 10 OFFSET 2")?
+    assert s == .Select(SelectStmt {
+        columns: [.Name("id"), .Name("name")],
+        table: "t",
+        where: .None,
+        order: .Some(OrderBy { col: "name", desc: true }),
+        limit: .Some(10),
+        offset: .Some(2),
+    })
+}
+
+test "limit comma form swaps offset and limit" {
+    let s = parse_one("SELECT a FROM t LIMIT 3, 4")?
+    if s is .Select(x) {
+        assert x.limit == .Some(4)
+        assert x.offset == .Some(3)
+    } else {
+        fail ParseError.Unexpected { found: "not a select" }
+    }
+}
+
+test "where clauses compose and/or/not and all comparison ops" {
+    let s = parse_one("SELECT a FROM t WHERE a != 1 AND b <> 2 OR c >= 3 OR NOT d < 4 OR e <= 5 OR f == 6")?
+    if s is .Select(x) {
+        // OR chains fold left-associatively, exactly like parse.y.
+        let x1: Expr = .Cmp(.Ne, .Column("a"), iv(1))
+        let x2: Expr = .Cmp(.Ne, .Column("b"), iv(2))
+        let x3: Expr = .Cmp(.Ge, .Column("c"), iv(3))
+        let x4: Expr = .Not(.Cmp(.Lt, .Column("d"), iv(4)))
+        let x5: Expr = .Cmp(.Le, .Column("e"), iv(5))
+        let x6: Expr = .Cmp(.Eq, .Column("f"), iv(6))
+        let want: Expr = .Or(.Or(.Or(.Or(.And(x1, x2), x3), x4), x5), x6)
+        assert x.where == .Some(want)
+    } else {
+        fail ParseError.Unexpected { found: "not a select" }
+    }
+}
+
+test "insert with and without a column list" {
+    let s = parse_one("INSERT INTO t (a, b) VALUES (1, -2.5);")?
+    assert s == .Insert(InsertStmt {
+        table: "t",
+        columns: ["a", "b"],
+        values: [iv(1), .Literal(.Real(-2.5))],
+    })
+    let s2 = parse_one("INSERT INTO t VALUES ('x', NULL, x'ff');")?
+    assert s2 == .Insert(InsertStmt {
+        table: "t",
+        columns: [],
+        values: [
+            .Literal(.Text("x")),
+            .Literal(.Null),
+            .Literal(.Blob([255u8].to_vec())),
+        ],
+    })
+}
+
+test "create table with column and table constraints" {
+    let s = parse_one("CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT NOT NULL, c REAL UNIQUE, d BLOB DEFAULT x'00', e CHECK (e > 0), FOREIGN KEY (a) REFERENCES o(x), PRIMARY KEY (a));")?
+    if s is .CreateTable(ct) {
+        assert ct.name == "t"
+        assert ct.if_not_exists == false
+        assert ct.without_rowid == false
+        assert ct.columns.len() == 5
+        assert ct.columns[0] == ColumnDef {
+            name: "a", declared: "INTEGER", primary_key: true, pk_desc: false,
+            not_null: false, unique: false, collate: "",
+        }
+        assert ct.columns[1] == ColumnDef {
+            name: "b", declared: "TEXT", primary_key: false, pk_desc: false,
+            not_null: true, unique: false, collate: "",
+        }
+        assert ct.columns[3].declared == "BLOB"
+        assert ct.constraints.len() == 2
+        assert ct.constraints[0] == .Check
+        assert ct.constraints[1] == .PrimaryKey { cols: [IndexCol { col: "a", collate: "", desc: false, expr: false }] }
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+}
+
+test "create table if not exists with quoted names and type sizes" {
+    let s = parse_one("CREATE TABLE IF NOT EXISTS \"my tbl\" (\"col one\" VARCHAR(20), n DECIMAL(10,5) PRIMARY KEY DESC) WITHOUT ROWID;")?
+    if s is .CreateTable(ct) {
+        assert ct.name == "my tbl"
+        assert ct.if_not_exists == true
+        assert ct.without_rowid == true
+        assert ct.columns[0].name == "col one"
+        assert ct.columns[0].declared == "VARCHAR (20)"
+        assert ct.columns[1].declared == "DECIMAL (10,5)"
+        assert ct.columns[1].primary_key == true
+        assert ct.columns[1].pk_desc == true
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+}
+
+test "parses real sqlite_master sql" {
+    // The exact shape python's sqlite3 writes into sqlite_master.
+    let s = parse_one("CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \"age\" INTEGER)")?
+    if s is .CreateTable(ct) {
+        assert ct.name == "users"
+        assert ct.columns.len() == 3
+        assert ct.columns[0].name == "id"
+        assert ct.columns[0].declared == "INTEGER"
+        assert ct.columns[0].primary_key == true
+        assert ct.columns[1].not_null == true
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+}
+
+test "drop table with and without if exists" {
+    assert parse_one("DROP TABLE t;")? == .DropTable { name: "t", if_exists: false }
+    assert parse_one("DROP TABLE IF EXISTS t")? == .DropTable { name: "t", if_exists: true }
+}
+
+test "update and delete" {
+    let u = parse_one("UPDATE t SET a = 1, b = 'x' WHERE c > 2;")?
+    assert u == .Update(UpdateStmt {
+        table: "t",
+        sets: [("a", iv(1)), ("b", .Literal(.Text("x")))],
+        where: .Some(.Cmp(.Gt, .Column("c"), iv(2))),
+    })
+    let d = parse_one("DELETE FROM t WHERE a = NULL;")?
+    assert d == .Delete(DeleteStmt {
+        table: "t",
+        where: .Some(.Cmp(.Eq, .Column("a"), .Literal(.Null))),
+    })
+}
+
+test "transaction statements" {
+    assert parse_one("BEGIN;")? == .Begin
+    assert parse_one("BEGIN TRANSACTION;")? == .Begin
+    assert parse_one("COMMIT;")? == .Commit
+    assert parse_one("END;")? == .Commit
+    assert parse_one("ROLLBACK;")? == .Rollback
+}
+
+test "case-insensitive keywords and negative literals" {
+    let s = parse_one("select * from t where x = -5 order by x asc limit 1;")?
+    if s is .Select(x) {
+        assert x.where == .Some(.Cmp(.Eq, .Column("x"), iv(-5)))
+        assert x.order == .Some(OrderBy { col: "x", desc: false })
+        assert x.limit == .Some(1)
+    } else {
+        fail ParseError.Unexpected { found: "not a select" }
+    }
+}
+
+test "parse_sql handles scripts and stray semicolons" {
+    let stmts = parse_sql("BEGIN; SELECT a FROM t;; COMMIT")?
+    assert stmts.len() == 3
+    assert stmts[0] == .Begin
+    assert stmts[2] == .Commit
+}
+
+test "errors are clean" {
+    let e1 = try parse_one("SELECT")
+    assert e1 is .Err(ParseError.Eof)
+    let e2 = try parse_one("SELECT FROM t")
+    assert e2 is .Err(_)
+    let e3 = try parse_one("FOO BAR 1")
+    assert e3 is .Err(_)
+    let e4 = try parse_one("'unterminated")
+    assert e4 is .Err(_)
+    let e5 = try parse_one("SELECT a FROM t; SELECT b FROM t")
+    assert e5 is .Err(ParseError.Unsupported { what: "multiple statements" })
+}
+
+test "random bytes never panic" {
+    verify.property(seed: 777, trials: 3000) { mut t =>
+        let n = t.pick(60)
+        let bytes: Vec<u8> = Vec.filled(n, 0)
+        let k: u64 = 0
+        while k < n {
+            bytes[k] = t.draw<u8>()
+            k += 1
+        }
+        // Lex+parse either produces statements or fails with a ParseError;
+        // neither outcome may panic.
+        let r = try parse_sql(bytes.view_of())
+        if r is .Ok(stmts) {
+            true
+        } else {
+            true
+        }
+    }
+}
+test "create index: columns, collate, direction, expressions, partial" {
+    // Basic single column.
+    let s = parse_one("CREATE INDEX ix ON t(a);")?
+    if s is .CreateIndex(ci) {
+        assert ci.name == "ix"
+        assert ci.table == "t"
+        assert ci.unique == false
+        assert ci.if_not_exists == false
+        assert ci.partial == false
+        assert ci.cols.len() == 1
+        assert ci.cols[0] == IndexCol { col: "a", collate: "", desc: false, expr: false }
+    } else {
+        fail ParseError.Unexpected { found: "not a create index" }
+    }
+    // UNIQUE IF NOT EXISTS, composite with per-column COLLATE/DESC, any
+    // COLLATE/direction order, expression columns, WHERE (partial).
+    let s2 = parse_one("CREATE UNIQUE INDEX IF NOT EXISTS ix2 ON t2(a COLLATE NOCASE DESC, b ASC, lower(c), (d+1) DESC) WHERE a > 0;")?
+    if s2 is .CreateIndex(ci2) {
+        assert ci2.unique == true
+        assert ci2.if_not_exists == true
+        assert ci2.partial == true
+        assert ci2.cols.len() == 4
+        assert ci2.cols[0] == IndexCol { col: "a", collate: "NOCASE", desc: true, expr: false }
+        assert ci2.cols[1] == IndexCol { col: "b", collate: "", desc: false, expr: false }
+        assert ci2.cols[2] == IndexCol { col: "", collate: "", desc: false, expr: true }
+        assert ci2.cols[3] == IndexCol { col: "", collate: "", desc: true, expr: true }
+    } else {
+        fail ParseError.Unexpected { found: "not a create index" }
+    }
+    // DROP INDEX with IF EXISTS.
+    let s3 = parse_one("DROP INDEX IF EXISTS ix;")?
+    assert s3 == .DropIndex { name: "ix", if_exists: true }
+}
+
+test "create table acceptance: python-written schema shapes" {
+    // Shapes verified ACCEPT by sqlite 3.45/3.50 (the DDL below produces
+    // 14 columns and two autoindexes there); sqlb must load them. Note
+    // GENERATED BY DEFAULT AS does not exist in either version's grammar —
+    // only GENERATED ALWAYS AS and the AS shorthand.
+    let s = parse_one("CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT COLLATE NOCASE DEFAULT 'x', c INT DEFAULT -1, d REAL DEFAULT (2.5), e TIMESTAMP DEFAULT CURRENT_TIMESTAMP, f INT CONSTRAINT c1 NOT NULL ON CONFLICT ROLLBACK, g BLOB DEFAULT x'00', h INT REFERENCES o(x) ON DELETE NO ACTION ON UPDATE SET NULL MATCH FULL DEFERRABLE INITIALLY DEFERRED, i INT, j TEXT GENERATED ALWAYS AS (i) STORED, k INT, l INT GENERATED ALWAYS AS (k) VIRTUAL, m INT AS (i) STORED, n INT, CONSTRAINT c2 UNIQUE(h, i COLLATE NOCASE DESC), UNIQUE(j, l) ON CONFLICT IGNORE);")?
+    if s is .CreateTable(ct) {
+        assert ct.name == "t"
+        assert ct.columns.len() == 14
+        assert ct.columns[0].name == "a"
+        assert ct.columns[0].primary_key == true
+        assert ct.columns[1].collate == "NOCASE"
+        assert ct.columns[5].not_null == true
+        // Table constraints: the named UNIQUE (as a column list) and the
+        // unnamed UNIQUE with ON CONFLICT.
+        let uniques: u64 = 0
+        let ci: u64 = 0
+        while ci < ct.constraints.len() {
+            if ct.constraints[ci] is .Unique {
+                uniques += 1
+            }
+            ci += 1
+        }
+        assert uniques == 2
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+    // STRICT, with and without WITHOUT ROWID, in either order.
+    let s2 = parse_one("CREATE TABLE u(a INT PRIMARY KEY, b INT) STRICT;")?
+    if s2 is .CreateTable(ut) {
+        assert ut.strict == true
+        assert ut.without_rowid == false
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+    let s3 = parse_one("CREATE TABLE u(a INT PRIMARY KEY, b INT) WITHOUT ROWID, STRICT;")?
+    if s3 is .CreateTable(ut3) {
+        assert ut3.strict == true
+        assert ut3.without_rowid == true
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+    let s4 = parse_one("CREATE TABLE u(a INT PRIMARY KEY, b INT) STRICT, WITHOUT ROWID;")?
+    if s4 is .CreateTable(ut4) {
+        assert ut4.strict == true
+        assert ut4.without_rowid == true
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+    // Composite table-level PRIMARY KEY with per-column collate/desc.
+    let s5 = parse_one("CREATE TABLE v(a INT, b TEXT, PRIMARY KEY(a DESC, b COLLATE NOCASE));")?
+    if s5 is .CreateTable(vt) {
+        assert vt.constraints.len() == 1
+        assert vt.constraints[0] == .PrimaryKey { cols: [
+            IndexCol { col: "a", collate: "", desc: true, expr: false },
+            IndexCol { col: "b", collate: "NOCASE", desc: false, expr: false },
+        ] }
+    } else {
+        fail ParseError.Unexpected { found: "not a create table" }
+    }
+}

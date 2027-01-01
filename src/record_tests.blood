@@ -1,0 +1,196 @@
+namespace sqlb.record
+
+// Byte vectors below were lifted from databases written by the reference
+// SQLite 3.45.1 (vendor/probe*.py) — they pin the on-disk format exactly.
+
+test "encodes the reference sqlite_master row byte-for-byte" {
+    // Cell from probe.db: types [23,15,15,1,131], data "table","t","t",2,
+    // "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val REAL)".
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val REAL)"
+    let rec = encode([.Text("table"), .Text("t"), .Text("t"), .Int(2), .Text(sql.clone())])
+    let want: [u8; 7] = [0x07, 0x17, 0x0f, 0x0f, 0x01, 0x81, 0x03]
+    assert rec[0..7] == want
+    assert rec.len() == 7 + 5 + 1 + 1 + 1 + sql.len()
+    assert rec[7..12] == b"table"
+    assert rec[12..13] == b"t"
+    assert rec[13..14] == b"t"
+    assert rec[14] == 2
+    let sqlb: Vec<u8> = std.bytes.of_str(sql)
+    assert rec[15..] == sqlb.view_of()
+}
+
+test "encodes the reference four-column row" {
+    // probe4.db cell body: hlen=5, types [2,2,2,23], 1500,1500,1500,"1.5e3"
+    let body: [u8; 16] = [0x05, 0x02, 0x02, 0x02, 0x17,
+        0x05, 0xdc, 0x05, 0xdc, 0x05, 0xdc,
+        0x31, 0x2e, 0x35, 0x65, 0x33]
+    let rec = encode([.Int(1500), .Int(1500), .Int(1500), .Text("1.5e3")])
+    assert rec.len() == 16
+    assert rec[0..16] == body[0..16]
+}
+
+test "encodes constant and small-integer serials" {
+    assert encode([.Null]) == [0x02, 0x00]
+    assert encode([.Int(0)]) == [0x02, 0x08]
+    assert encode([.Int(1)]) == [0x02, 0x09]
+    assert encode([.Int(127)]) == [0x02, 0x01, 0x7f]
+    assert encode([.Int(128)]) == [0x02, 0x02, 0x00, 0x80]
+    assert encode([.Int(-1)]) == [0x02, 0x01, 0xff]
+    assert encode([.Int(-128)]) == [0x02, 0x01, 0x80]
+    assert encode([.Int(-129)]) == [0x02, 0x02, 0xff, 0x7f]
+    assert encode([.Int(32767)]) == [0x02, 0x02, 0x7f, 0xff]
+    assert encode([.Int(32768)]) == [0x02, 0x03, 0x00, 0x80, 0x00]
+    assert encode([.Int(8388607)]) == [0x02, 0x03, 0x7f, 0xff, 0xff]
+    assert encode([.Int(8388608)]) == [0x02, 0x04, 0x00, 0x80, 0x00, 0x00]
+    assert encode([.Int(2147483647)]) == [0x02, 0x04, 0x7f, 0xff, 0xff, 0xff]
+    // 2^31 no longer fits 4 bytes: serial 5 carries 6 bytes (00 00 80 00 00 00).
+    assert encode([.Int(2147483648)]) == [0x02, 0x05, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]
+    assert encode([.Int(140737488355327)]) == [0x02, 0x05, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff]
+    // 2^47 needs the 8-byte serial 6 (00 00 80 00 00 00 00 00).
+    assert encode([.Int(140737488355328)]) == [0x02, 0x06, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert encode([.Int(-9223372036854775808)]) == [0x02, 0x06, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    assert encode([.Int(9223372036854775807)]) == [0x02, 0x06, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+}
+
+test "encodes floats, text and blobs with modern serials" {
+    // 1.5 = 0x3ff8000000000000
+    assert encode([.Real(1.5)]) == [0x02, 0x07, 0x3f, 0xf8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    // "ab" is 2 bytes of text: serial 2*2+13 = 17
+    assert encode([.Text("ab")]) == [0x02, 0x11, 0x61, 0x62]
+    // 2-byte blob: serial 2*2+12 = 16
+    assert encode([.Blob([0x01, 0x02])]) == [0x02, 0x10, 0x01, 0x02]
+    // Empty text and empty blob: 13 and 12
+    assert encode([.Text("")]) == [0x02, 0x0d]
+    assert encode([.Blob([])]) == [0x02, 0x0c]
+    // Multi-byte UTF-8 counts bytes: "é" is 2 bytes → serial 17
+    assert encode([.Text("\u{e9}")]) == [0x02, 0x11, 0xc3, 0xa9]
+}
+
+test "decodes the reference rows" {
+    let body: [u8; 16] = [0x05, 0x02, 0x02, 0x02, 0x17,
+        0x05, 0xdc, 0x05, 0xdc, 0x05, 0xdc,
+        0x31, 0x2e, 0x35, 0x65, 0x33]
+    let vals = decode(body)?
+    let want: Vec<sqlb.value.Value> = [.Int(1500), .Int(1500), .Int(1500), .Text("1.5e3")]
+    assert vals == want
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, val REAL)"
+    let rec = encode([.Text("table"), .Text("t"), .Text("t"), .Int(2), .Text(sql.clone())])
+    let back = decode(rec)?
+    let want2: Vec<sqlb.value.Value> = [.Text("table"), .Text("t"), .Text("t"), .Int(2), .Text(sql)]
+    assert back == want2
+    // serial 10/11 read back as NULL
+    let want3: Vec<sqlb.value.Value> = [.Null, .Null]
+    assert decode([0x03, 0x0a, 0x0b])? == want3
+    let want4: Vec<sqlb.value.Value> = [.Int(0)]
+    assert decode([0x02, 0x08])? == want4
+    let want5: Vec<sqlb.value.Value> = [.Int(1)]
+    assert decode([0x02, 0x09])? == want5
+}
+
+test "roundtrips a wide value set" {
+    let vals: Vec<sqlb.value.Value> = [
+        .Null, .Int(0), .Int(1), .Int(-1), .Int(127), .Int(128), .Int(-128), .Int(-129),
+        .Int(32767), .Int(32768), .Int(-32768), .Int(-32769),
+        .Int(8388607), .Int(8388608), .Int(2147483647), .Int(2147483648),
+        .Int(-2147483648), .Int(140737488355327), .Int(140737488355328),
+        .Int(-140737488355328), .Int(-140737488355329),
+        .Int(9223372036854775807), .Int(-9223372036854775808),
+        .Real(0.0), .Real(-0.0), .Real(1.5), .Real(-2.25), .Real(1e300), .Real(5e-324),
+        .Real(std.f64.INFINITY), .Real(std.f64.NEG_INFINITY),
+        .Text(""), .Text("x"), .Text("héllo wörld"), .Text("中文"),
+        .Blob([]), .Blob([0x00]), .Blob([0xff, 0xfe, 0xfd]),
+    ]
+    let enc = encode(vals.view_of())
+    let dec = decode(enc)?
+    assert dec.len() == vals.len()
+    for i in 0..vals.len() {
+        let a = vals[i].clone()
+        let b = dec[i].clone()
+        // NaN reals compare unequal; compare their bits instead.
+        if a is .Real(x) && x != x {
+            assert b is .Real(y) && y != y
+        } else {
+            assert a == b
+        }
+    }
+}
+
+test "decode rejects malformed records" {
+    assert (try decode([])).is_err()
+    assert (try decode([0x05])).is_err()          // hlen beyond buffer
+    assert decode([0x02, 0x01, 0xff])?.len() == 1  // one 1-byte int
+    assert (try decode([0x03, 0x0f, 0xff])).is_err()      // text(1) = 0xff: bad UTF-8
+    assert (try decode([0x02, 0x80, 0x00, 0x41])).is_err() // type varint past header
+}
+
+test "serial type table matches the C reference" {
+    assert serial_type(.Null) == 0
+    assert serial_type(.Int(0)) == 8
+    assert serial_type(.Int(1)) == 9
+    assert serial_type(.Int(-1)) == 1
+    assert serial_type(.Int(127)) == 1
+    assert serial_type(.Int(128)) == 2
+    assert serial_type(.Int(-129)) == 2
+    assert serial_type(.Int(32768)) == 3
+    assert serial_type(.Int(8388608)) == 4
+    // There is no 5-byte serial: 2^31 takes the 6-byte serial 5, and only
+    // values above 2^47-1 take the 8-byte serial 6.
+    assert serial_type(.Int(2147483648)) == 5
+    assert serial_type(.Int(140737488355327)) == 5
+    assert serial_type(.Int(140737488355328)) == 6
+    assert serial_type(.Real(1.0)) == 7
+    assert serial_type(.Text("")) == 13
+    assert serial_type(.Blob([])) == 12
+    assert serial_type(.Text("abc")) == 19
+    assert serial_type(.Blob([1, 2, 3])) == 18
+    assert serial_len(0) == 0
+    assert serial_len(5) == 6
+    assert serial_len(7) == 8
+    assert serial_len(12) == 0
+    assert serial_len(13) == 0
+    assert serial_len(23) == 5
+}
+
+test "record roundtrip fuzz" {
+    verify.property(seed: 20261231, trials: 3000) { mut t =>
+        let nf = t.pick(6)
+        let fields: Vec<sqlb.value.Value> = []
+        let i: u64 = 0
+        while i < nf {
+            let kind = t.draw<u64>() % 6
+            if kind == 0 {
+                fields.push(.Null)
+            } else if kind == 1 {
+                fields.push(.Int(t.draw<u64>().to_i64()))
+            } else if kind == 2 {
+                fields.push(.Real(std.f64.from_bits(t.draw<u64>())))
+            } else if kind == 3 {
+                let n = t.pick(24)
+                let tb = std.bytes.Bytes.new()
+                let j: u64 = 0
+                while j < n {
+                    tb.push_byte((0x20 + t.draw<u64>() % 0x5f).to_u8())
+                    j += 1
+                }
+                fields.push(.Text(tb.to_str() ?? ""))
+            } else if kind == 4 {
+                let n = t.pick(24)
+                let bb = std.bytes.Bytes.new()
+                let j: u64 = 0
+                while j < n {
+                    bb.push_byte(t.draw<u64>().to_u8())
+                    j += 1
+                }
+                fields.push(.Blob(bb.into_vec()))
+            } else {
+                // A multi-byte UTF-8 char
+                fields.push(.Text("é\u{4e2d}x"))
+            }
+            i += 1
+        }
+        let enc = encode(fields.view_of())
+        let dec = decode(enc)?
+        // Byte-level roundtrip: stable even for NaN payloads.
+        encode(dec.view_of()) == enc && dec.len() == fields.len()
+    }
+}

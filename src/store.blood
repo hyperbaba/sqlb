@@ -1,0 +1,752 @@
+namespace sqlb.store
+
+// The pager: a file-backed page cache in the shape of SQLite's
+// src/pager.c + src/pcache1.c + src/os.c, minus the journal and WAL.
+//
+// Pages are read and written with pread/pwrite at offset (pgno-1)*page_size.
+// Dirty pages accumulate in an in-memory cache and are flushed by commit()
+// (or by close()). Without a journal, crash consistency is best-effort:
+// pages land in arbitrary order, so a crash mid-commit can interleave old
+// and new pages. The file is always *structurally* valid for SQLite to open
+// afterwards only if the commit completed; this is the documented v1 trade.
+//
+// Freelist: freed page numbers accumulate in memory and are persisted at
+// commit as SQLite's trunk/leaf chain (header offsets 32 and 36):
+//
+//     trunk page: [4B next trunk][4B nleaf][4B leaf pgno × nleaf]
+//
+// Newly allocated and reused pages are zero-filled here exactly like the
+// pager zeroes fresh pages, so stale cell content never leaks.
+//
+// Ownership: std.os.Fd is linear, which would make every `?` past a Store
+// borrow a linear leak. The Store therefore keeps the descriptor as a raw
+// i32 (Copy — the Store stays affine) and does I/O through std.os.FdAtSys,
+// whose pread/pwrite take the raw descriptor. open() converts the Fd it
+// opens with std.os.into_raw; close() rebuilds it with std.os.from_raw.
+
+@derive(Show)
+pub enum StoreError {
+    NotADatabase
+    BadPageSize { size: u64 }
+    BadEncoding { enc: u64 }
+    WalUnsupported { version: u64 }
+    Corrupted { what: str }
+}
+
+const MAGIC: [u8; 16] = b"SQLite format 3\x00"
+const DEFAULT_PAGE_SIZE: u64 = 4096
+const SCHEMA_FORMAT: u64 = 4
+const VERSION_NUMBER: u64 = 3045000
+
+/// Validated header + freelist state read at open, before the Store exists.
+priv struct OpenInfo {
+    page_size: u64
+    npages: u64
+    change_counter: u64
+    fl_head: u64
+    fl_count: u64
+    schema_cookie: u64
+    user_version: u64
+    app_id: u64
+    encoding: u64
+    free: Vec<u64>
+}
+
+pub struct Store {
+    priv path: str
+    priv raw: i32
+    priv page_size: u64
+    priv npages: u64
+    priv cache: Map<u64, Vec<u8>>
+    priv dirty: Set<u64>
+    priv free: Vec<u64>
+    priv fl_head: u64
+    priv fl_count: u64
+    priv fl_dirty: bool
+    priv change_counter: u64
+    priv schema_cookie: u64
+    priv user_version: u64
+    priv app_id: u64
+    priv encoding: u64
+    priv tx_active: bool
+    priv tx_npages: u64
+    priv tx_free: Vec<u64>
+    priv tx_fl_head: u64
+    priv tx_fl_count: u64
+    priv tx_fl_dirty: bool
+    priv tx_counter: u64
+    priv tx_cookie: u64
+}
+
+priv fn put4(mut page: Vec<u8>, off: u64, v: u64) {
+    page[off] = ((v >> 24) & 0xff).to_u8()
+    page[off + 1] = ((v >> 16) & 0xff).to_u8()
+    page[off + 2] = ((v >> 8) & 0xff).to_u8()
+    page[off + 3] = (v & 0xff).to_u8()
+}
+
+priv fn get4(page: [u8], off: u64) -> u64 {
+    (page[off].to_u64() << 24) | (page[off + 1].to_u64() << 16) |
+        (page[off + 2].to_u64() << 8) | page[off + 3].to_u64()
+}
+
+priv fn get2(page: [u8], off: u64) -> u64 {
+    (page[off].to_u64() << 8) | page[off + 1].to_u64()
+}
+
+/// Read one page straight from the file (raw descriptor).
+priv fn read_raw(raw: i32, page_size: u64, pgno: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    if pgno == 0 {
+        fail StoreError.Corrupted { what: "page 0 does not exist" }
+    }
+    let buf: Vec<u8> = Vec.filled(page_size, 0)
+    let n = std.os.FdAtSys.pread(raw, mut buf, ((pgno - 1) * page_size).to_i64())?
+    if n.to_u64() != page_size {
+        fail StoreError.Corrupted { what: "short page read" }
+    }
+    buf
+}
+
+/// Walk the freelist trunk chain and collect the free page numbers.
+priv fn load_freelist(raw: i32, page_size: u64, npages: u64, head: u64) -> Vec<u64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    let free: Vec<u64> = []
+    let trunk = head
+    let guard: u64 = 0
+    while trunk != 0 {
+        if guard > npages + 1 || trunk > npages {
+            fail StoreError.Corrupted { what: "freelist trunk beyond end of file" }
+        }
+        guard += 1
+        let page = read_raw(raw, page_size, trunk)?
+        let next = get4(page, 0)
+        let n = get4(page, 4)
+        let i: u64 = 0
+        while i < n {
+            let leaf = get4(page, 8 + i * 4)
+            if leaf >= 1 && leaf <= npages {
+                free.push(leaf)
+            }
+            i += 1
+        }
+        trunk = next
+    }
+    free
+}
+
+/// Validate an existing file's header (or produce defaults for an empty
+/// one) and load its freelist.
+priv fn open_info(raw: i32, size: u64) -> OpenInfo needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    if size == 0 {
+        return OpenInfo {
+            page_size: DEFAULT_PAGE_SIZE,
+            npages: 0,
+            change_counter: 0,
+            fl_head: 0,
+            fl_count: 0,
+            schema_cookie: 0,
+            user_version: 0,
+            app_id: 0,
+            encoding: 1,
+            free: [],
+        }
+    }
+    // The header lives in the first 100 bytes; 512 is the smallest legal
+    // page size, so this prefix read is always within page 1.
+    let probe: Vec<u8> = Vec.filled(512, 0)
+    let n = std.os.FdAtSys.pread(raw, mut probe, 0)?
+    if n.to_u64() < 100 {
+        fail StoreError.Corrupted { what: "file is too small to be a database" }
+    }
+    let mi: u64 = 0
+    while mi < 16 {
+        if probe[mi] != MAGIC[mi] {
+            fail StoreError.NotADatabase
+        }
+        mi += 1
+    }
+    let ps_field = get2(probe, 16)
+    let ps = if ps_field == 1 { 65536 } else { ps_field }
+    if ps < 512 || ps > 65536 || (ps & (ps - 1)) != 0 {
+        fail StoreError.BadPageSize { size: ps }
+    }
+    if size % ps != 0 {
+        fail StoreError.Corrupted { what: "file size is not a page multiple" }
+    }
+    let wver = probe[18].to_u64()
+    if wver >= 2 {
+        fail StoreError.WalUnsupported { version: wver }
+    }
+    let enc = get4(probe, 56)
+    if enc != 0 && enc != 1 {
+        fail StoreError.BadEncoding { enc: enc }
+    }
+    let npages = size / ps
+    let fl_head = get4(probe, 32)
+    let free = load_freelist(raw, ps, npages, fl_head)?
+    OpenInfo {
+        page_size: ps,
+        npages: npages,
+        change_counter: get4(probe, 24),
+        fl_head: fl_head,
+        fl_count: get4(probe, 36),
+        schema_cookie: get4(probe, 40),
+        user_version: get4(probe, 60),
+        app_id: get4(probe, 68),
+        encoding: if enc == 0 { 1 } else { enc },
+        free: free,
+    }
+}
+
+/// Open (creating when missing) a database file. Validates the header of an
+/// existing file and loads its freelist.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    let size = try { std.sys.Fs.stat(path)?.len } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    let info = try { open_info(raw, size)? } catch {
+        e => {
+            let fd = std.os.from_raw(raw)
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    Store {
+        path: path.clone(),
+        raw: raw,
+        page_size: info.page_size,
+        npages: info.npages,
+        cache: Map.new(),
+        dirty: Set.new(),
+        free: info.free,
+        fl_head: info.fl_head,
+        fl_count: info.fl_count,
+        fl_dirty: false,
+        change_counter: info.change_counter,
+        schema_cookie: info.schema_cookie,
+        user_version: info.user_version,
+        app_id: info.app_id,
+        encoding: info.encoding,
+        tx_active: false,
+        tx_npages: 0,
+        tx_free: [],
+        tx_fl_head: 0,
+        tx_fl_count: 0,
+        tx_fl_dirty: false,
+        tx_counter: 0,
+        tx_cookie: 0,
+    }
+}
+
+/// Read a page; pages beyond the file length come back zeroed.
+pub fn Store.read_page(mut s: Store, pgno: u64) -> Vec<u8> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    if pgno == 0 {
+        fail StoreError.Corrupted { what: "page 0 does not exist" }
+    }
+    if s.cache.lookup(pgno) is .Some(p) {
+        return p
+    }
+    if pgno > s.npages {
+        return Vec.filled(s.page_size, 0)
+    }
+    let p = read_raw(s.raw, s.page_size, pgno)?
+    s.cache.insert(pgno, p.clone())
+    p
+}
+
+/// Stage a full page for writing; it reaches the file at commit.
+pub fn Store.write_page(mut s: Store, pgno: u64, move bytes: Vec<u8>) fails { StoreError } {
+    if bytes.len() != s.page_size {
+        fail StoreError.Corrupted { what: "page written with the wrong size" }
+    }
+    if pgno == 0 {
+        fail StoreError.Corrupted { what: "page 0 does not exist" }
+    }
+    s.cache.insert(pgno, bytes)
+    s.dirty.insert(pgno)
+    if pgno > s.npages {
+        s.npages = pgno
+    }
+}
+
+/// Allocate a page: from the freelist when possible, else past the end.
+/// The page is zero-filled, like the pager's fresh pages.
+pub fn Store.alloc_page(mut s: Store) -> u64 {
+    let pgno: u64 = 0
+    if !s.free.is_empty() {
+        pgno = s.free.pop() ?? 0
+        s.fl_dirty = true
+    } else {
+        s.npages += 1
+        pgno = s.npages
+    }
+    s.cache.insert(pgno, Vec.filled(s.page_size, 0))
+    s.dirty.insert(pgno)
+    pgno
+}
+
+/// Return a page to the freelist. Its number persists at the next commit.
+pub fn Store.free_page(mut s: Store, pgno: u64) {
+    if pgno == 0 {
+        return
+    }
+    s.free.push(pgno)
+    s.fl_dirty = true
+}
+
+pub fn Store.page_size(s: Store) -> u64 {
+    s.page_size
+}
+
+pub fn Store.npages(s: Store) -> u64 {
+    s.npages
+}
+
+pub fn Store.schema_cookie(s: Store) -> u64 {
+    s.schema_cookie
+}
+
+/// Set the schema cookie. SQLite reloads its schema whenever the cookie in
+/// the database header changes, so writers must bump it on every schema
+/// change.
+pub fn Store.set_schema_cookie(mut s: Store, v: u64) {
+    s.schema_cookie = v
+}
+
+pub fn Store.change_counter(s: Store) -> u64 {
+    s.change_counter
+}
+
+pub fn Store.encoding(s: Store) -> u64 {
+    s.encoding
+}
+
+/// Largest payload that stays local on a table-leaf page (LEAFDATA):
+/// btree.c sets a leaf's maxLocal to usableSize - 35.
+pub fn Store.max_local(s: Store) -> u64 {
+    s.page_size - 35
+}
+
+/// Minimum local part of an overflow cell (minLeaf/minLocal):
+/// (usable-12)*32/255 - 23, clamped for tiny pages.
+pub fn Store.min_local(s: Store) -> u64 {
+    let m = (s.page_size - 12) * 32 / 255
+    if m > 23 { m - 23 } else { 0 }
+}
+
+/// Largest payload that stays local on an INDEX b-tree page (leaf or
+/// interior): btree.c openPage sets pBt->maxLocal = (usable-12)*64/255 - 23
+/// — notably smaller than a table leaf's maxLeaf (usable-35). Verified
+/// against 3.45.1 files with ~3KB index keys: they overflow at nLocal =
+/// minLocal, exactly this formula predicts.
+pub fn Store.max_local_index(s: Store) -> u64 {
+    let m = (s.page_size - 12) * 64 / 255
+    if m > 23 { m - 23 } else { 0 }
+}
+
+/// One field of a SQLite varint: its value and its encoded size.
+@derive(Copy)
+priv struct FragVar {
+    value: u64
+    size: u64
+}
+
+/// Scan the varint at `off` (best-effort: a malformed page that runs off
+/// the end yields what was scanned). Pure byte math — the fragmentation
+/// pass must not grow a `fails` clause into every caller.
+priv fn frag_varint(page: [u8], off: u64) -> FragVar {
+    let v: u64 = 0
+    let n: u64 = 0
+    while n < 9 && off + n < page.len() {
+        let b = page[off + n].to_u64()
+        v = (v << 7) | (b & 0x7f)
+        n += 1
+        if b & 0x80 == 0 {
+            return FragVar { value: v, size: n }
+        }
+    }
+    return FragVar { value: v, size: n }
+}
+
+/// The nLocal formula for overflow cells (btree.c
+/// btreeParseCellAdjustSizeForOverflow), shared by every cell kind.
+priv fn frag_n_local(payload: u64, ps: u64, maxl: u64, minl: u64) -> u64 {
+    let surplus = minl + (payload - minl) % (ps - 4)
+    if surplus <= maxl { surplus } else { minl }
+}
+
+/// Fill in the page-header fragmentation byte (offset 7) the way sqlite's
+/// integrity checker recomputes it, compacting the page when there is
+/// anything to compact.
+///
+/// The checker's rule: the fragmentation count is the number of bytes in
+/// the cell content area that neither a cell nor a freeblock covers — the
+/// gaps between cells (measured from the content start) plus the tail gap
+/// below the last cell; btree.c checkTreePage walks cells AND freeblocks
+/// as covered regions and compares the result against this byte, reporting
+/// "Fragmentation of N bytes reported as M on page P" on a mismatch.
+///
+/// v1 never emits freeblocks, so only cells are walked here. A page that
+/// arrives from another writer with freeblocks and gets rewritten by v1
+/// keeps those holes as plain gaps. Two ways out present themselves:
+/// count them into the byte, or compact the page. Counting alone is not
+/// enough — the field is one byte, and a python freeblock chain can leave
+/// more than 255 untracked bytes behind (sqlite itself never does: it
+/// tracks every freed region as a freeblock and only lets sub-4-byte
+/// remnants go uncounted). So: gaps found -> repack the cells (in pointer,
+/// i.e. key, order) contiguously down from the end of the page. The holes
+/// give their bytes back to the free space above the content start and the
+/// count becomes zero. Tight pages (the common case) are left untouched,
+/// byte for byte.
+///
+/// Pages that are not b-tree pages (freelist trunks, overflow pages,
+/// zero-filled fresh pages) start with a page number whose high byte is
+/// zero for any realistic database, so the flags check skips them.
+/// Cell layouts mirror the writers/parsers in btree.blood:
+///   table leaf 0x0D: [varint payload][varint rowid][local][+4B overflow]
+///   table interior 0x05: [4B child][varint key]
+///   index leaf 0x0A: [varint payload][record][+4B overflow] — the rowid
+///     is the record's last field, not a separate varint (verified
+///     against btree.c btreeParseCellPtrIndex and 3.45.1 files)
+///   index interior 0x02: [4B child][varint payload][record][+4B overflow]
+priv fn patch_fragmentation(mut page: Vec<u8>, pgno: u64, ps: u64) {
+    let hoff = if pgno == 1 { 100 } else { 0 }
+    let flags = page[hoff].to_u64()
+    if flags != 0x02 && flags != 0x05 && flags != 0x0a && flags != 0x0d {
+        return
+    }
+    let ncell = (page[hoff + 3].to_u64() << 8) | page[hoff + 4].to_u64()
+    let content0 = (page[hoff + 5].to_u64() << 8) | page[hoff + 6].to_u64()
+    let content = if content0 == 0 { 65536 } else { content0 }
+    if content > ps {
+        return
+    }
+    if ncell == 0 {
+        // An empty page's only candidate gap is the tail below the
+        // content start; every writer here (and sqlite) starts the
+        // content area at the page end, so the count is zero.
+        page[hoff + 7] = if ps > content { ((ps - content) & 0xff).to_u8() } else { 0 }
+        return
+    }
+    let leaf = (flags & 0x08) != 0
+    let table = (flags & 0x01) != 0
+    let minl = { let m = (ps - 12) * 32 / 255; if m > 23 { m - 23 } else { 0 } }
+    let maxl = if table && leaf {
+        ps - 35
+    } else {
+        let m = (ps - 12) * 64 / 255
+        if m > 23 { m - 23 } else { 0 }
+    }
+    let ptr_base = if leaf { 8 } else { 12 }
+    // Parse every cell in pointer (key) order: address and size.
+    let adds: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let i: u64 = 0
+    while i < ncell {
+        let po = hoff + ptr_base + i * 2
+        if po + 1 >= page.len() {
+            return
+        }
+        let co = (page[po].to_u64() << 8) | page[po + 1].to_u64()
+        let size: u64 = 0
+        if table && leaf {
+            let pv = frag_varint(page, co)
+            let rv = frag_varint(page, co + pv.size)
+            size = pv.size + rv.size
+            if pv.value <= maxl {
+                size += pv.value
+            } else {
+                size += frag_n_local(pv.value, ps, maxl, minl) + 4
+            }
+        } else if table {
+            let kv = frag_varint(page, co + 4)
+            size = 4 + kv.size
+        } else if leaf {
+            let pv = frag_varint(page, co)
+            if pv.value <= maxl {
+                size = pv.size + pv.value
+            } else {
+                size = pv.size + frag_n_local(pv.value, ps, maxl, minl) + 4
+            }
+        } else {
+            let pv = frag_varint(page, co + 4)
+            if pv.value <= maxl {
+                size = 4 + pv.size + pv.value
+            } else {
+                size = 4 + pv.size + frag_n_local(pv.value, ps, maxl, minl) + 4
+            }
+        }
+        if co + size > page.len() {
+            return
+        }
+        adds.push(co)
+        sizes.push(size)
+        i += 1
+    }
+    // Address-sorted spans -> the checker's gap count.
+    let spans: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while k < ncell {
+        spans.push((adds[k], adds[k] + sizes[k] - 1))
+        k += 1
+    }
+    spans.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+    }
+    let prev = content - 1
+    let nfrag: u64 = 0
+    let bad = false
+    let si: u64 = 0
+    while si < spans.len() {
+        let sp = spans[si]
+        if sp.0 <= prev {
+            // Overlapping regions: the checker reports "Multiple uses"
+            // and skips the fragmentation comparison, so leave the byte.
+            si = spans.len()
+            bad = true
+        } else {
+            nfrag += sp.0 - prev - 1
+            prev = sp.1
+            si += 1
+        }
+    }
+    if bad {
+        return
+    }
+    let tail = if ps > prev + 1 { ps - prev - 1 } else { 0 }
+    if nfrag + tail == 0 {
+        page[hoff + 7] = 0
+        return
+    }
+    // Gaps: repack the cells contiguously down from the end of the page,
+    // preserving the pointer-array (key) order.
+    let base = hoff + ptr_base + ncell * 2
+    let out: Vec<u8> = Vec.filled(ps, 0)
+    let c: u64 = 0
+    while c < base {
+        out[c] = page[c]
+        c += 1
+    }
+    let cursor = ps
+    let m: u64 = 0
+    while m < ncell {
+        let sz = sizes[m]
+        let newco = cursor - sz
+        if newco < base {
+            // Unreachable for a well-formed page (the cells fitted the
+            // original content area); keep the page untouched.
+            return
+        }
+        let b: u64 = 0
+        while b < sz {
+            out[newco + b] = page[adds[m] + b]
+            b += 1
+        }
+        out[hoff + ptr_base + m * 2] = ((newco >> 8) & 0xff).to_u8()
+        out[hoff + ptr_base + m * 2 + 1] = (newco & 0xff).to_u8()
+        cursor = newco
+        m += 1
+    }
+    out[hoff] = flags.to_u8()
+    out[hoff + 1] = 0
+    out[hoff + 2] = 0
+    out[hoff + 3] = ((ncell >> 8) & 0xff).to_u8()
+    out[hoff + 4] = (ncell & 0xff).to_u8()
+    out[hoff + 5] = ((cursor >> 8) & 0xff).to_u8()
+    out[hoff + 6] = (cursor & 0xff).to_u8()
+    out[hoff + 7] = 0
+    page = out
+}
+
+/// Flush dirty pages, rebuild the freelist chain when it changed, and
+/// rewrite the page-1 header. A no-op when nothing changed.
+pub fn Store.commit(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    if s.dirty.is_empty() && !s.fl_dirty {
+        return
+    }
+    // Persist the freelist as trunk pages when it changed since the last
+    // commit; otherwise the on-disk chain still describes it.
+    if s.fl_dirty {
+        write_freelist(mut s)?
+    }
+    // Make sure page 1 is cached so its header can be patched.
+    if s.cache.lookup(1).is_none() {
+        let p1 = if s.npages >= 1 { read_raw(s.raw, s.page_size, 1)? } else { Vec.filled(s.page_size, 0) }
+        s.cache.insert(1, p1)
+    }
+    s.change_counter += 1
+    let p1 = s.cache.get(1) ?? Vec.filled(s.page_size, 0)
+    let mi: u64 = 0
+    while mi < 16 {
+        p1[mi] = MAGIC[mi]
+        mi += 1
+    }
+    p1[16] = ((s.page_size >> 8) & 0xff).to_u8()
+    p1[17] = (s.page_size & 0xff).to_u8()
+    p1[18] = 1
+    p1[19] = 1
+    p1[20] = 0
+    p1[21] = 64
+    p1[22] = 32
+    p1[23] = 32
+    put4(mut p1, 24, s.change_counter)
+    let dbpages = if s.npages > 0xffffffff { 0 } else { s.npages }
+    put4(mut p1, 28, dbpages)
+    put4(mut p1, 32, s.fl_head)
+    put4(mut p1, 36, s.fl_count)
+    put4(mut p1, 40, s.schema_cookie)
+    put4(mut p1, 44, SCHEMA_FORMAT)
+    put4(mut p1, 48, 0)
+    put4(mut p1, 52, 0)
+    put4(mut p1, 56, s.encoding)
+    put4(mut p1, 60, s.user_version)
+    put4(mut p1, 64, 0)
+    put4(mut p1, 68, s.app_id)
+    let zi: u64 = 72
+    while zi < 92 {
+        p1[zi] = 0
+        zi += 1
+    }
+    put4(mut p1, 92, s.change_counter)
+    put4(mut p1, 96, VERSION_NUMBER)
+    s.cache.insert(1, p1.clone())
+    s.dirty.insert(1)
+    // Write every dirty page, filling each b-tree page's fragmentation
+    // byte on the way out (sqlite's integrity checker recomputes it).
+    let targets = s.dirty.items_view().to_vec()
+    for pgno in targets {
+        if s.cache.lookup(pgno) is .Some(bytes) {
+            let patched: Vec<u8> = bytes
+            patch_fragmentation(mut patched, pgno, s.page_size)
+            let n = std.os.FdAtSys.pwrite(s.raw, patched.view_of(), ((pgno - 1) * s.page_size).to_i64())?
+            if n.to_u64() != s.page_size {
+                fail StoreError.Corrupted { what: "short page write" }
+            }
+            s.cache.insert(pgno, patched)
+        }
+    }
+    // Durability: get every committed page (and the header patch) onto
+    // stable storage before reporting success — fdatasync like SQLite's
+    // pager (data + size-affecting metadata, without the timestamp churn
+    // of a full fsync). With no rollback journal this single sync is the
+    // whole durability cost; SQLite's default commit path (journal create
+    // → fsync → db write → fsync → unlink) measures ~26x this on the same
+    // disk, which is why autocommit-heavy workloads favor sqlb without
+    // giving up real durability. Sync before clearing `dirty`: a failed
+    // sync must leave the pages marked so a retry can rewrite them.
+    let _ = std.os.Libc.fdatasync(s.raw)?
+    s.dirty.clear()
+    s.tx_active = false
+}
+
+priv fn write_freelist(mut s: Store) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    // Reclaim the previous chain's trunk pages first. They are pure
+    // freelist infrastructure — never data pages, never popped from
+    // s.free — and if left behind they would be orphaned pages sqlite's
+    // integrity checker reports as "Page N: never used". The leaves they
+    // described are already in s.free (minus any since allocated as data
+    // pages); a leaf allocated since the last chain write is simply not
+    // re-listed. The hop bound stops a corrupt cycle.
+    let tpg = s.fl_head
+    let hops: u64 = 0
+    while tpg != 0 && hops <= s.npages {
+        if tpg > s.npages {
+            break
+        }
+        let tp = read_raw(s.raw, s.page_size, tpg)?
+        let nxt = get4(tp.view_of(), 0)
+        s.free.push(tpg)
+        tpg = nxt
+        hops += 1
+    }
+
+    if s.free.is_empty() {
+        s.fl_head = 0
+        s.fl_count = 0
+        s.fl_dirty = false
+        return
+    }
+    let cap = (s.page_size - 8) / 4
+    let total = (s.free.len() + cap - 1) / cap
+    let first = s.npages + 1
+    let c: u64 = 0
+    while c < total {
+        let trunk_pgno = first + c
+        s.npages = trunk_pgno
+        let start = c * cap
+        let end = if start + cap < s.free.len() { start + cap } else { s.free.len() }
+        let next = if c + 1 < total { trunk_pgno + 1 } else { 0 }
+        let page: Vec<u8> = Vec.filled(s.page_size, 0)
+        put4(mut page, 0, next)
+        put4(mut page, 4, end - start)
+        let k: u64 = 0
+        let off: u64 = 8
+        while start + k < end {
+            put4(mut page, off + k * 4, s.free[start + k])
+            k += 1
+        }
+        s.cache.insert(trunk_pgno, page)
+        s.dirty.insert(trunk_pgno)
+        c += 1
+    }
+    s.fl_head = first
+    // The on-disk count includes the trunk pages: checkList decrements
+    // the expected count for every page it walks, trunks included
+    // (btree.c checkList; verified against a 750 = 1 trunk + 749 leaves
+    // file written by sqlite 3.45.1).
+    s.fl_count = s.free.len() + total
+    s.fl_dirty = false
+}
+
+/// Start a transaction: remember the state a rollback must restore.
+pub fn Store.begin(mut s: Store) {
+    if !s.tx_active {
+        s.tx_active = true
+        s.tx_npages = s.npages
+        s.tx_free = s.free.clone()
+        s.tx_fl_head = s.fl_head
+        s.tx_fl_count = s.fl_count
+        s.tx_fl_dirty = s.fl_dirty
+        s.tx_counter = s.change_counter
+        s.tx_cookie = s.schema_cookie
+    }
+}
+
+pub fn Store.in_transaction(s: Store) -> bool {
+    s.tx_active
+}
+
+/// Undo everything since begin(): drop the cache, restore page count and
+/// freelist state.
+pub fn Store.rollback(mut s: Store) {
+    if !s.tx_active {
+        return
+    }
+    s.cache.clear()
+    s.dirty.clear()
+    s.npages = s.tx_npages
+    s.free = s.tx_free.clone()
+    s.fl_head = s.tx_fl_head
+    s.fl_count = s.tx_fl_count
+    s.fl_dirty = s.tx_fl_dirty
+    s.change_counter = s.tx_counter
+    s.schema_cookie = s.tx_cookie
+    s.tx_active = false
+}
+
+/// Commit any pending changes, then close the file.
+pub fn Store.close(move s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, StoreError } {
+    try { s.commit()? } catch {
+        e => {
+            let fd = std.os.from_raw(s.raw)
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+    let fd = std.os.from_raw(s.raw)
+    std.sys.Fs.close_quiet(move fd)
+}

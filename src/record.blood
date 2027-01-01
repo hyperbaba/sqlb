@@ -1,0 +1,208 @@
+namespace sqlb.record
+
+// The record codec: OP_MakeRecord (src/vdbe.c) and sqlite3VdbeSerialGet
+// (src/vdbeaux.c), with the modern serial-type table (SQLite 3.45+):
+//
+//     0        NULL
+//     1..6     1/2/3/4/6/8-byte big-endian two's-complement integers
+//     7        IEEE 754 64-bit float, big-endian
+//     8, 9     integer constants 0 and 1 (schema format ≥ 4, i.e. always)
+//     10       internal nochange-NULL; reads back as NULL
+//     11       reserved; reads back as NULL
+//     ≥12 even BLOB of (t-12)/2 bytes
+//     ≥13 odd  TEXT of (t-13)/2 bytes
+//
+// Record layout:
+//
+//     | hdr-size | type 0 | … | type N-1 | data0 | … | data N-1 |
+//
+// where hdr-size is a varint counting itself and every type is a varint.
+// Note the length coding: BLOB/TEXT serials are 2N+12 / 2N+13 — *not* the
+// historic 13+N (verified against databases written by SQLite 3.45.1).
+
+@derive(Copy, Show)
+pub enum RecordError {
+    Truncated
+    BadHeader
+    BadText
+}
+
+/// The serial type a single value is stored with.
+pub fn serial_type(v: sqlb.value.Value) -> u64 {
+    match v {
+        .Null => 0
+        .Int(i) => int_serial(i)
+        .Real(_) => 7
+        .Text(t) => t.len() * 2 + 13
+        .Blob(b) => b.len() * 2 + 12
+    }
+}
+
+/// Integer serial selection (the MEM_Int branch of OP_MakeRecord): the
+/// magnitude class comes from ~i for negatives, exactly as in the C.
+pub fn int_serial(i: i64) -> u64 {
+    let uu: u64 = if i < 0 {
+        (~i).to_u64()
+    } else {
+        i.to_u64()
+    }
+    if uu <= 127 {
+        if (i & 1) == i {
+            8 + uu
+        } else {
+            1
+        }
+    } else if uu <= 32767 {
+        2
+    } else if uu <= 8388607 {
+        3
+    } else if uu <= 2147483647 {
+        4
+    } else if uu <= 140737488355327 {
+        5
+    } else {
+        6
+    }
+}
+
+/// Data bytes a serial type carries (sqlite3VdbeSerialTypeLen).
+pub fn serial_len(t: u64) -> u64 {
+    if t >= 12 {
+        return (t - 12) / 2
+    }
+    if t == 1 || t == 2 || t == 3 || t == 4 {
+        return t
+    }
+    if t == 5 {
+        return 6
+    }
+    if t == 6 || t == 7 {
+        return 8
+    }
+    0
+}
+
+priv fn push_be(mut out: std.bytes.Bytes, v: u64, n: u64) {
+    let k = n
+    while k > 0 {
+        out.push_byte(((v >> ((k - 1) * 8)) & 0xff).to_u8())
+        k -= 1
+    }
+}
+
+priv fn read_be(buf: [u8], off: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    let k = off
+    while k < off + n {
+        v = (v << 8) | buf[k].to_u64()
+        k += 1
+    }
+    v
+}
+
+priv fn sign_extend(u: u64, n: u64) -> i64 {
+    if n >= 8 {
+        return u.to_i64()
+    }
+    let sh: i64 = (64 - n * 8).to_i64()
+    (u << sh.to_u64()).to_i64() >> sh
+}
+
+priv fn write_data(v: sqlb.value.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => {}
+        .Int(i) => {
+            let st = int_serial(i)
+            if st >= 1 && st <= 6 {
+                push_be(mut out, i.to_u64(), serial_len(st))
+            }
+            // serials 8/9 carry no data
+        }
+        .Real(r) => push_be(mut out, std.f64.to_bits(r), 8),
+        .Text(t) => out.push_bytes(t),
+        .Blob(b) => out.push_bytes(b.view_of()),
+    }
+}
+
+/// Encode fields into one record (the OP_MakeRecord output).
+pub fn encode(fields: [sqlb.value.Value]) -> Vec<u8> {
+    let hsize: u64 = 1
+    for f in fields {
+        hsize += sqlb.varint.len(serial_type(f))
+    }
+    let out = std.bytes.Bytes.new()
+    let _ = sqlb.varint.put_into(hsize, mut out)
+    for f in fields {
+        let _ = sqlb.varint.put_into(serial_type(f), mut out)
+    }
+    for f in fields {
+        write_data(f, mut out)
+    }
+    out.into_vec()
+}
+
+/// Decode a record into its fields (the OP_Column extraction).
+pub fn decode(buf: [u8]) -> Vec<sqlb.value.Value> fails { RecordError } {
+    if buf.len() == 0 {
+        fail .Truncated
+    }
+    let hd = sqlb.varint.get(buf, 0) catch { sqlb.varint.VarintError.Truncated => fail .Truncated }
+    let hlen = hd.value
+    let hsize = hd.size
+    if hlen < 1 || hsize > hlen {
+        fail .BadHeader
+    }
+    if hlen > buf.len() {
+        fail .Truncated
+    }
+    let types: Vec<u64> = []
+    let off = hsize
+    while off < hlen {
+        let t = sqlb.varint.get(buf, off) catch { sqlb.varint.VarintError.Truncated => fail .BadHeader }
+        if off + t.size > hlen {
+            // The type varint runs past the header: malformed record.
+            fail .BadHeader
+        }
+        types.push(t.value)
+        off += t.size
+    }
+    let fields: Vec<sqlb.value.Value> = []
+    let doff = hlen
+    for t in types {
+        let n = serial_len(t)
+        if doff + n > buf.len() {
+            fail .Truncated
+        }
+        if t == 0 || t == 10 || t == 11 {
+            fields.push(.Null)
+        } else if t >= 1 && t <= 6 {
+            let u = read_be(buf, doff, n)
+            fields.push(.Int(sign_extend(u, n)))
+            doff += n
+        } else if t == 7 {
+            let u = read_be(buf, doff, 8)
+            fields.push(.Real(std.f64.from_bits(u)))
+            doff += 8
+        } else if t == 8 {
+            fields.push(.Int(0))
+        } else if t == 9 {
+            fields.push(.Int(1))
+        } else {
+            let raw = buf[doff..doff + n]
+            if (t & 1) == 1 {
+                let ts = try std.text.from_utf8_slice(raw)
+                if ts is .Ok(s) {
+                    fields.push(.Text(s))
+                } else {
+                    fail .BadText
+                }
+            } else {
+                fields.push(.Blob(raw.to_vec()))
+            }
+            doff += n
+        }
+    }
+    // Trailing payload bytes (zero-padding from NULL-trim records) are
+    // ignored, exactly like OP_Column.
+    fields
+}
