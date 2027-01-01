@@ -510,62 +510,8 @@ priv fn exec_select(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, sel: sq
     } else {
         sqlb.btree.scan_all(mut store, tbl.rootpgno)?
     }
-    let matched: Vec<(i64, Vec<sqlb.value.Value>)> = []
-    for row_pack in rows {
-        let rowid = row_pack.0
-        let fields = sqlb.record.decode(row_pack.1.view_of())?
-        let row = row_values(tbl, fields.view_of(), rowid)
-        let keep = true
-        if sel.where is .Some(w) {
-            keep = where_matches(w, tbl, row.view_of())?
-        }
-        if keep {
-            matched.push((rowid, row))
-        }
-    }
-    // ORDER BY: sort by the column, ties broken by rowid in the same
-    // direction (a stable, total order).
-    if sel.order is .Some(ob) {
-        let idx = column_index(tbl, ob.col)
-        if idx is .None {
-            fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: ob.col.clone() }
-        }
-        let ci = idx ?? 0
-        let desc = ob.desc
-        // A NOCASE column sorts through NOCASE (text-text folds).
-        let ob_nocase = column_collate_nocase(tbl, ob.col)
-        // ORDER BY on the rowid alias ascending is already the scan order:
-        // the alias column reads back as the rowid, so sorting would be a
-        // no-op — skip it. Narrowed scans deliver rows in index order, not
-        // rowid order, so the skip only fires on an unnarrowed scan.
-        let alias_order = !desc && ci.to_i64() == tbl.rowid_alias && narrow is .None && ix_cands is .None
-        if !alias_order {
-        matched.sort_by { (a: (i64, Vec<sqlb.value.Value>), b: (i64, Vec<sqlb.value.Value>)) -> Ordering =>
-            let c = if ob_nocase {
-                sqlb.value.compare_nocase(a.1[ci].clone(), b.1[ci].clone())
-            } else {
-                sqlb.value.compare(a.1[ci].clone(), b.1[ci].clone())
-            }
-            let r = c
-            if desc {
-                r = if c == .Less { .Greater } else if c == .Greater { .Less } else { .Equal }
-            }
-            if r == .Equal {
-                r = if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
-                if desc {
-                    r = if r == .Less { .Greater } else if r == .Greater { .Less } else { .Equal }
-                }
-            }
-            r
-        }
-        }
-    }
-    // LIMIT / OFFSET (negative LIMIT means unlimited; negative OFFSET 0).
-    // LIMIT caps the number of rows returned, starting at OFFSET.
-    let total = matched.len()
-    let lim = if sel.limit is .Some(l) && l >= 0 { l.to_u64() } else { total }
-    let end = if start + lim < total { start + lim } else { total }
-    // Projection.
+    // Projection resolution up front: both row paths share it, and an
+    // invalid column must fail before any row is touched.
     let names: Vec<str> = []
     let idxs: Vec<u64> = []
     for sc in sel.columns {
@@ -586,23 +532,138 @@ priv fn exec_select(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, sel: sq
             idxs.push(ci2 ?? 0)
         }
     }
-    let out: Vec<Vec<sqlb.value.Value>> = []
-    let k = start
-    while k < end && k < matched.len() {
-        let mrow = matched[k].1.clone()
-        let projected: Vec<sqlb.value.Value> = []
-        let j: u64 = 0
-        while j < idxs.len() {
-            let cj = idxs[j]
-            if cj < mrow.len() {
-                projected.push(mrow[cj].clone())
-            } else {
-                projected.push(.Null)
+    // SELECT * in column order projects the decoded row as-is: the row can
+    // move straight into the output (no per-column clones).
+    let star = idxs.len() == tbl.columns.len()
+    if star {
+        let i: u64 = 0
+        while i < idxs.len() {
+            if idxs[i] != i {
+                star = false
             }
-            j += 1
+            i += 1
         }
-        out.push(projected)
-        k += 1
+    }
+
+    // ORDER BY analysis. Sorting needs every row materialized; a sort on
+    // the rowid alias ascending is already the scan order, so it streams
+    // like an unsorted query (the alias column reads back as the rowid).
+    let ob_desc = false
+    let ob_nocase = false
+    let ob_ci: u64 = 0
+    let alias_order = false
+    if sel.order is .Some(ob) {
+        let idx = column_index(tbl, ob.col)
+        if idx is .None {
+            fail ExecError.NoSuchColumn { table: tbl.name.clone(), column: ob.col.clone() }
+        }
+        ob_desc = ob.desc
+        ob_nocase = column_collate_nocase(tbl, ob.col)
+        ob_ci = idx ?? 0
+        alias_order = !ob.desc && ob_ci.to_i64() == tbl.rowid_alias
+            && narrow is .None && ix_cands is .None
+    }
+
+    let out: Vec<Vec<sqlb.value.Value>> = []
+    if sel.order is .None || alias_order {
+        // Streaming path: decode each row straight into its table-width
+        // form (one exact-size Vec, no intermediate), filter, and project.
+        // LIMIT ends the scan at the last wanted row.
+        let matches: u64 = 0
+        let pushed: u64 = 0
+        let lim = if sel.limit is .Some(l) && l >= 0 { l.to_u64() } else { std.u64.MAX }
+        let ri: u64 = 0
+        while ri < rows.len() {
+            let rowid = rows[ri].0
+            let row = sqlb.record.decode_row(rows[ri].1.view_of(), tbl.columns.len(), tbl.rowid_alias, rowid)?
+            let keep = true
+            if sel.where is .Some(w) {
+                keep = where_matches(w, tbl, row.view_of())?
+            }
+            if keep {
+                if matches >= start && pushed < lim {
+                    let orow = if star {
+                        row
+                    } else {
+                        let projected: Vec<sqlb.value.Value> = Vec.filled(idxs.len(), sqlb.value.Value.Null)
+                        let j: u64 = 0
+                        while j < idxs.len() {
+                            let cj = idxs[j]
+                            if cj < row.len() {
+                                projected[j] = row[cj].clone()
+                            } else {
+                                projected[j] = sqlb.value.Value.Null
+                            }
+                            j += 1
+                        }
+                        projected
+                    }
+                    out.push(orow)
+                    pushed += 1
+                }
+                matches += 1
+                if pushed >= lim {
+                    break
+                }
+            }
+            ri += 1
+        }
+    } else {
+        // Materialize + sort path: ORDER BY on a non-alias column needs
+        // every row in hand before the first goes out.
+        let matched: Vec<(i64, Vec<sqlb.value.Value>)> = []
+        for row_pack in rows {
+            let rowid = row_pack.0
+            let fields = sqlb.record.decode(row_pack.1.view_of())?
+            let row = row_values(tbl, fields.view_of(), rowid)
+            let keep = true
+            if sel.where is .Some(w) {
+                keep = where_matches(w, tbl, row.view_of())?
+            }
+            if keep {
+                matched.push((rowid, row))
+            }
+        }
+        // ORDER BY: sort by the column, ties broken by rowid in the same
+        // direction (a stable, total order).
+        matched.sort_by { (a: (i64, Vec<sqlb.value.Value>), b: (i64, Vec<sqlb.value.Value>)) -> Ordering =>
+            let c = if ob_nocase {
+                sqlb.value.compare_nocase(a.1[ob_ci].clone(), b.1[ob_ci].clone())
+            } else {
+                sqlb.value.compare(a.1[ob_ci].clone(), b.1[ob_ci].clone())
+            }
+            let r = c
+            if ob_desc {
+                r = if c == .Less { .Greater } else if c == .Greater { .Less } else { .Equal }
+            }
+            if r == .Equal {
+                r = if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+                if ob_desc {
+                    r = if r == .Less { .Greater } else if r == .Greater { .Less } else { .Equal }
+                }
+            }
+            r
+        }
+        let total = matched.len()
+        let lim = if sel.limit is .Some(l) && l >= 0 { l.to_u64() } else { total }
+        let end = if start + lim < total { start + lim } else { total }
+        let k = start
+        while k < end && k < matched.len() {
+            let mrow = matched[k].1.clone()
+            let projected: Vec<sqlb.value.Value> = Vec.filled(idxs.len(), sqlb.value.Value.Null)
+            let j: u64 = 0
+            while j < idxs.len() {
+                let cj = idxs[j]
+                if cj < mrow.len() {
+                    projected[j] = mrow[cj].clone()
+                } else {
+                    projected[j] = sqlb.value.Value.Null
+                }
+                j += 1
+            }
+            out.push(projected)
+            k += 1
+        }
     }
     return .Rows(names, out)
 }

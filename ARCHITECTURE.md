@@ -18,7 +18,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/vdbe.c` (`applyAffinity`), `src/build.c` (`sqlite3AffinityType`) | `src/value.blood` | Affinity from declared type (INT→INTEGER; CHAR/CLOB/TEXT→TEXT; REAL/FLOA/DOUB→REAL; BLOB or none→BLOB/no-affinity; else NUMERIC); INTEGER/REAL/NUMERIC convert lossless real→int and numeric-looking text; TEXT affinity stringifies numbers |
 | `src/tokenize.c` | `src/lexer.blood` | SQL tokenizer |
 | `src/parse.y` (LALR) | `src/parser.blood` | Hand-written recursive-descent parser (Blood has no grammar generator; the AST is the same shape parse.y produces) |
-| `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs |
+| `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs. Unsorted SELECTs (and rowid-alias ORDER BY) stream: `record.decode_row` builds each row as one exact-size Vec and `SELECT *` moves it into the output — no per-row intermediate Vecs (RESULTS entry 21) |
 | `src/main.c`, `src/shell.c` | `main.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages |
 | `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_bound / run_script / close + a statement cache on the bound path (text -> parsed statements), statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs, prepare/bind/step |
 
@@ -374,16 +374,16 @@ gap) and the structural analysis of the remaining ones are in
 `bench/RESULTS.md`. The harness also reports a library-mode lane
 (`bench/capi_bench.c`): sqlb through its C API (prepare once, bind, step
 many) vs pysqlite's cached-statement execute. Headlines: sqlb **beats**
-the SQLite C library through its Python client on **seven of eleven
-workloads** and matches two more — rowid point lookups (0.73x),
-per-statement-commit INSERT (0.73x — both engines journal every commit;
-sqlb's per-commit path is leaner), DELETE-all (0.84x), full scans
-(0.89–0.91x — sqlb formats every output row; SQLite's fetchall does not),
-indexed-column UPDATE (0.99x), inserts with index maintenance (0.98x);
-insert-txn (1.09x) and UPDATE-all (1.02x) are at parity (single-commit
+the SQLite C library through its Python client on **six of eleven
+workloads** and matches three more within window noise — rowid point
+lookups (0.59x), full scans (0.67–0.69x — sqlb formats every output row;
+SQLite's fetchall does not), per-statement-commit INSERT (0.74x — both
+engines journal every commit; sqlb's per-commit path is leaner),
+DELETE-all (0.83x), indexed-column UPDATE (0.97x); index-insert (1.03x),
+insert-txn (1.07x) and UPDATE-all (1.07x) are at parity (single-commit
 rows move ±0.1x with window noise) now that the rollback journal gives
-both engines the same per-commit durability sequence. index-point (1.27x)
+both engines the same per-commit durability sequence. index-point (1.19x)
 is the last engine-level gap — the library-mode lane measures it without
-parse to hide behind (1.40x on prepared inserts); index-range is at the
+parse to hide behind (1.46x on prepared inserts); index-range is at the
 per-process floor (engine work ~0.3 ms). sqlb's process starts in ~0.5 ms
 versus 9–19 ms for a Python invocation.

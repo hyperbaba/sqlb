@@ -206,3 +206,69 @@ pub fn decode(buf: [u8]) -> Vec<sqlb.value.Value> fails { RecordError } {
     // ignored, exactly like OP_Column.
     fields
 }
+
+/// Decode a record straight into a table-width row — the lean read path.
+/// One exact-size Vec (no growth reallocations), one pass over the serial
+/// types, and the rowid-alias column filled from the rowid: this replaces
+/// the decode -> row_values round trip (two Vecs plus a per-field copy per
+/// row). Fields beyond the row width are skipped; missing ones stay NULL;
+/// trailing payload bytes are ignored, as in decode().
+pub fn decode_row(buf: [u8], ncols: u64, alias: i64, rowid: i64) -> Vec<sqlb.value.Value> fails { RecordError } {
+    let row: Vec<sqlb.value.Value> = Vec.filled(ncols, sqlb.value.Value.Null)
+    if buf.len() == 0 {
+        fail .Truncated
+    }
+    let hd = sqlb.varint.get(buf, 0) catch { sqlb.varint.VarintError.Truncated => fail .Truncated }
+    let hlen = hd.value
+    let hsize = hd.size
+    if hlen < 1 || hsize > hlen {
+        fail .BadHeader
+    }
+    if hlen > buf.len() {
+        fail .Truncated
+    }
+    let off = hsize
+    let doff = hlen
+    let i: u64 = 0
+    while off < hlen {
+        let t = sqlb.varint.get(buf, off) catch { sqlb.varint.VarintError.Truncated => fail .BadHeader }
+        if off + t.size > hlen {
+            fail .BadHeader
+        }
+        off += t.size
+        let n = serial_len(t.value)
+        if doff + n > buf.len() {
+            fail .Truncated
+        }
+        if i < ncols {
+            if t.value == 0 || t.value == 10 || t.value == 11 {
+                row[i] = sqlb.value.Value.Null
+            } else if t.value >= 1 && t.value <= 6 {
+                let u = read_be(buf, doff, n)
+                row[i] = sqlb.value.Value.Int(sign_extend(u, n))
+            } else if t.value == 7 {
+                row[i] = sqlb.value.Value.Real(std.f64.from_bits(read_be(buf, doff, 8)))
+            } else if t.value == 8 {
+                row[i] = sqlb.value.Value.Int(0)
+            } else if t.value == 9 {
+                row[i] = sqlb.value.Value.Int(1)
+            } else if (t.value & 1) == 1 {
+                let raw = buf[doff..doff + n]
+                let ts = try std.text.from_utf8_slice(raw)
+                if ts is .Ok(s) {
+                    row[i] = sqlb.value.Value.Text(s)
+                } else {
+                    fail .BadText
+                }
+            } else {
+                row[i] = sqlb.value.Value.Blob(buf[doff..doff + n].to_vec())
+            }
+        }
+        doff += n
+        i += 1
+    }
+    if alias >= 0 && alias.to_u64() < ncols {
+        row[alias.to_u64()] = sqlb.value.Value.Int(rowid)
+    }
+    return row
+}

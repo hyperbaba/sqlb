@@ -45,6 +45,16 @@ sqlb project notes:
   C API's per-step `Db` clone deep-copied the dirty set and made the step loop
   quadratic in transaction size (7.6 → 21.8 µs/step); borrowing in place made
   it flat (2.5 µs/step). Measure cost curves (block timings), not averages.
+- Profile with `blood profile --sample --alloc --bin ./sqlb -- <db> "<sql>"`
+  — it found the lean-row-path win directly: 160.5K allocations / 22.5 MiB
+  for one 20k-row scan (~8 per row: decode's two Vecs, the row Vec, the
+  projection Vec, growth reallocs). Allocation count, not bytes, was the
+  cost. `--limit N` caps the site list; `--alloc` alone skips perf (works
+  under restricted `perf_event_paranoid`).
+- Interleaved A/B beats sequential benchmarking for "did X regress" questions:
+  `/tmp/opencode/ab_test.py` alternates two binaries within one window
+  (best-of-N each), which cancels the 2-6x machine drift that makes
+  sequential ratios lie (both sides must move together for a ratio to hold).
 - Crash recovery: `./scripts/test-crash.sh` runs tests/crash_battery.py
   (kill -9 sqlb mid-run → CPython sqlite3 must recover) and
   tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover).
