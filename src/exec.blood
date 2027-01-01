@@ -922,13 +922,15 @@ priv fn exec_update(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, upd: sq
             let tix = tixs[ti].clone()
             if !tix.inert {
                 sqlb.btree.index_reset(mut store, tix.ix.rootpgno)?
+                let recs: Vec<Vec<u8>> = []
                 let r: u64 = 0
                 while r < table_rows.len() {
                     let fields = sqlb.record.decode(table_rows[r].1.view_of())?
                     let krec = ix_key_rec(tix, fields.view_of(), table_rows[r].0)
-                    let _ = sqlb.btree.index_insert(mut store, tix.ix.rootpgno, krec, tix.ix.unique, tix.ki.view_of())?
+                    recs.push(krec)
                     r += 1
                 }
+                sqlb.btree.index_insert_bulk(mut store, tix.ix.rootpgno, recs, tix.ki.view_of())?
             }
             ti += 1
         }

@@ -2255,13 +2255,118 @@ pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique
         }
     }
     let loc = descend_ix(mut store, root, rec.view_of(), ki)?
+    let _ = ix_insert_loc(mut store, root, move loc, rec, ki)?
+    return (root, Option.None)
+}
+
+/// Bulk-insert a run of records — the bulk rebuild path. The rightmost leaf
+/// is held in memory and appended to in place while records arrive in
+/// strictly ascending key order; an out-of-order record (or a full leaf)
+/// flushes the held page and falls back to a full descent+insert, then
+/// re-establishes the cursor on the leaf the record landed in. A sorted run
+/// — the common bulk re-index, where keys arrive in rowid order — costs one
+/// page read/write per leaf instead of a descent (and its page copies) per
+/// record. Precondition: records are distinct (rebuilds iterate table rows,
+/// one per rowid) and the index is non-unique (unique keeps the row-by-row
+/// path for its swap-conflict semantics).
+pub fn index_insert_bulk(mut store: sqlb.store.Store, root: u64, recs: Vec<Vec<u8>>, ki: [KeyCol]) -> u64 needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
+    let ps = sqlb.store.Store.page_size(store)
+    let maxl = sqlb.store.Store.max_local_index(store)
+    let minl = sqlb.store.Store.min_local(store)
+    let cur: u64 = 0
+    let page: Vec<u8> = []
+    let last: Option<Vec<u8>> = Option.None
+    let i: u64 = 0
+    while i < recs.len() {
+        let rec = recs[i].clone()
+        let ordered = last is .Some(lv) && ix_rec_cmp(lv.view_of(), rec.view_of(), ki)? == .Less
+        if cur != 0 && ordered {
+            // Tail append into the held page — no disk round trip.
+            let hoff = hdr_off(cur)
+            let ncell = read_ncell(page, hoff)
+            let content = read_content(page, hoff)
+            let cell = build_ix_cell(mut store, rec, ps, maxl, minl)?
+            let new_content = content - cell.len()
+            if content >= hoff + 8 + (ncell + 1) * 2 + cell.len() {
+                write_ptr(mut page, hoff, false, ncell, new_content)
+                let j: u64 = 0
+                while j < cell.len() {
+                    page[new_content + j] = cell[j]
+                    j += 1
+                }
+                write_header(mut page, hoff, FLAG_IX_LEAF, ncell + 1, new_content)
+                last = .Some(rec)
+                i += 1
+                continue
+            }
+            // Leaf full: fall through to the slow path (it splits).
+        }
+        if cur != 0 {
+            // Clone: `page` is rebound (or read at the final flush) again.
+            store.write_page(cur, page.clone())?
+            cur = 0
+        }
+        let loc = descend_ix(mut store, root, rec.view_of(), ki)?
+        // Cursor validity needs BOTH conditions:
+        //  - a descent that went rightmost at every level (empty path = the
+        //    root leaf) lands in the RIGHTMOST leaf;
+        //  - rec must be that leaf's LAST cell, i.e. above every key in the
+        //    tree — an all-rightmost descent can still land mid-leaf when
+        //    the rightmost leaf holds keys above rec.
+        // Only then is the held leaf the rightmost one ending with `rec`,
+        // and tail appends of larger records stay ordered. Anything else
+        // re-descends on the next record.
+        let all_right = true
+        let pi: u64 = 0
+        while pi < loc.path.len() {
+            if !loc.path[pi].via_rightmost {
+                all_right = false
+            }
+            pi += 1
+        }
+        let landed = ix_insert_loc(mut store, root, move loc, rec, ki)?
+        if landed is .Some(leaf) && all_right {
+            cur = leaf
+            page = store.read_page(cur)?
+            let hoff2 = hdr_off(cur)
+            let n2 = read_ncell(page, hoff2)
+            let tail_ok = false
+            if n2 > 0 {
+                let toff = read_ptr(page, hoff2, false, n2 - 1)
+                let tc = parse_ix_leaf(page, toff, ps, maxl, minl)?
+                let td1 = sqlb.varint.get(page, toff)?
+                let trec = read_ix_record(mut store, page.view_of(), toff + td1.size, tc.payload, tc.local_len, tc.ovfl)?
+                tail_ok = ix_rec_cmp(trec.view_of(), rec.view_of(), ki)? == .Equal
+            }
+            if !tail_ok {
+                cur = 0
+            }
+        } else {
+            // Interior-key hit, or any mid-tree landing: no usable cursor.
+            cur = 0
+        }
+        last = .Some(rec)
+        i += 1
+    }
+    if cur != 0 {
+        store.write_page(cur, page)?
+    }
+    return root
+}
+
+/// The body of index_insert past the descent: insert `rec` into the located
+/// page (leaf append/replace, stuck-descent leaf growth, or a split upward).
+/// Returns Some(final leaf pgno) when a leaf received the record — bulk
+/// builders use it to re-establish their cursor — and None when the entry
+/// already existed as an interior key (X1 hit).
+priv fn ix_insert_loc(mut store: sqlb.store.Store, root: u64, move loc: IXLoc, rec: Vec<u8>, ki: [KeyCol]) -> Option<u64> needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.record.RecordError, BTreeError } {
     let ps = sqlb.store.Store.page_size(store)
     let maxl = sqlb.store.Store.max_local_index(store)
     let minl = sqlb.store.Store.min_local(store)
     let hoff = hdr_off(loc.pgno)
     if loc.page[hoff] == FLAG_IX_INT {
         if loc.hit {
-            return (root, Option.None)
+            return Option.None
         }
         // Stuck descent: grow a fresh rightmost leaf (table-btree rule —
         // the parent routed here, so its keys already bound the new entry).
@@ -2271,7 +2376,7 @@ pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique
         let page = loc.page
         write_right(mut page, hoff, newleaf)
         store.write_page(loc.pgno, page)?
-        return (root, Option.None)
+        return Option.Some(newleaf)
     }
     let lbase = hoff + 8
     let ncell = read_ncell(loc.page, hoff)
@@ -2315,7 +2420,7 @@ pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique
             }
             write_header(mut page, hoff, FLAG_IX_LEAF, ncell + 1, new_content)
             store.write_page(loc.pgno, page)?
-            return (root, Option.None)
+            return Option.Some(loc.pgno)
         }
         let ex = extract_ix_cells(loc.page, hoff, ps, maxl, minl, -1)?
         cells = insert_cell_at(ex.view_of(), loc.idx, cell)
@@ -2329,7 +2434,7 @@ pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique
     }
     if lbase + total <= ps {
         layout_page_ix(mut store, loc.pgno, cells.view_of(), false, 0)?
-        return (root, Option.None)
+        return Option.Some(loc.pgno)
     }
     // Split: the divider cell (cells[split]) becomes the parent's key and is
     // lifted OUT of the right half (X2); both halves keep >= 1 cell (X5).
@@ -2374,13 +2479,13 @@ pub fn index_insert(mut store: sqlb.store.Store, root: u64, rec: Vec<u8>, unique
         layout_page_ix(mut store, n2, cells[split + 1..t], false, 0)?
         let rc0 = build_ix_int_cell(mut store, n1, div_rec, ps, maxl, minl)?
         layout_page_ix(mut store, root, [rc0], true, n2)?
-        return (root, Option.None)
+        return Option.Some(n2)
     }
     layout_page_ix(mut store, loc.pgno, cells[0..split], false, 0)?
     let new_pg = store.alloc_page()
     layout_page_ix(mut store, new_pg, cells[split + 1..t], false, 0)?
     push_ix_separator(mut store, root, loc.path.view_of(), loc.pgno, new_pg, div_rec)?
-    return (root, Option.None)
+    return Option.Some(new_pg)
 }
 
 /// The splitting leaf produced left (keeps its page number) and right (fresh

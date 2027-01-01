@@ -980,6 +980,90 @@ test "index eq_walk: interior keys never leak false matches" {
     }
 }
 
+test "index bulk insert: sorted runs and out-of-order fallback" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-ixbulk")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ixbulk.db")
+        let store = sqlb.store.Store.open(path)?
+        // Scrambled run: mostly-ascending keys with periodic descents —
+        // the builder's slow-path fallback (mid-tree landings) mixed with
+        // rightmost appends.
+        let root0 = sqlb.btree.index_create(mut store)?
+        let recs: Vec<Vec<u8>> = []
+        let v: i64 = 1
+        while v <= 400 {
+            let k = if v % 7 == 0 { 401 - v } else { v }
+            recs.push(sqlb.record.encode([.Int(k), .Int(v)]))
+            v += 1
+        }
+        let root = sqlb.btree.index_insert_bulk(mut store, root0, recs, [])?
+        assert sqlb.btree.index_check_invariants(mut store, root, [])?
+        let all = sqlb.btree.index_scan_all(mut store, root, [])?
+        assert all.len() == 400
+        // Entries must come out in ascending key order...
+        let prev: i64 = -1000000
+        let ai: u64 = 0
+        while ai < all.len() {
+            let f = sqlb.record.decode(all[ai].view_of())?
+            if f[0] is .Int(kk) {
+                assert kk >= prev
+                prev = kk
+            } else {
+                assert false
+            }
+            ai += 1
+        }
+        // ...and every model record must be present exactly once.
+        let mi: u64 = 0
+        while mi < recs.len() {
+            let fm = sqlb.record.decode(recs[mi].view_of())?
+            let found: u64 = 0
+            let ni: u64 = 0
+            while ni < all.len() {
+                let fa = sqlb.record.decode(all[ni].view_of())?
+                if fa[0] == fm[0] && fa[1] == fm[1] {
+                    found += 1
+                }
+                ni += 1
+            }
+            assert found == 1
+            mi += 1
+        }
+        // Equality + bounded range probes through the walks.
+        let eq1 = sqlb.btree.index_find_eq(mut store, root, .Int(394), 0, [])?
+        assert eq1.len() == 2
+        let rg = sqlb.btree.index_scan_between(mut store, root, .Int(100), .Int(200), 0, [])?
+        let want_rg: u64 = 0
+        let vi: i64 = 1
+        while vi <= 400 {
+            let k = if vi % 7 == 0 { 401 - vi } else { vi }
+            if k >= 100 && k <= 200 {
+                want_rg += 1
+            }
+            vi += 1
+        }
+        assert rg.len() == want_rg
+        // Sorted run: the pure append path with splits.
+        let root1 = sqlb.btree.index_create(mut store)?
+        let recs2: Vec<Vec<u8>> = []
+        let w: i64 = 1
+        while w <= 600 {
+            recs2.push(sqlb.record.encode([.Int(w), .Int(w * 2)]))
+            w += 1
+        }
+        let rootb = sqlb.btree.index_insert_bulk(mut store, root1, recs2, [])?
+        assert sqlb.btree.index_check_invariants(mut store, rootb, [])?
+        let all2 = sqlb.btree.index_scan_all(mut store, rootb, [])?
+        assert all2.len() == 600
+        let eq2 = sqlb.btree.index_find_eq(mut store, rootb, .Int(600), 0, [])?
+        assert eq2.len() == 1
+        let eq3 = sqlb.btree.index_find_eq(mut store, rootb, .Int(601), 0, [])?
+        assert eq3.len() == 0
+        sqlb.store.Store.close(move store)?
+    }
+}
+
 test "index btree UNIQUE flags duplicates and frees slots" {
     provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
         let dir = std.r#test.TempDir.with_prefix("sqlb-ixuniq")?
