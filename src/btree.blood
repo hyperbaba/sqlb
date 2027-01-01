@@ -462,38 +462,105 @@ priv fn descend(mut store: sqlb.store.Store, root: u64, target: i64) -> Located 
     let pgno = root
     let path: Vec<Step> = []
     loop {
-        let page = store.read_page(pgno)?
         let hoff = hdr_off(pgno)
+        // Fast path: a cached interior page is navigated on its borrowed
+        // view — zero clones. read_page returns an owned Vec, so the old
+        // code cloned every page of the descent; interior pages are pure
+        // navigation and never mutated. A cache miss, a leaf (the callers
+        // mutate it, so it is cloned once regardless), or a stuck interior
+        // page falls through to the owned path below.
+        if store.peek_page(pgno) is .Some(cv) {
+            let cpage = cv.view_of()
+            let fl = cpage[hoff]
+            if fl == FLAG_INTERIOR {
+                let n = read_ncell(cpage, hoff)
+                let lo: u64 = 0
+                let hiB = n
+                while lo < hiB {
+                    let mid = lo + (hiB - lo) / 2
+                    let off = read_ptr(cpage, hoff, true, mid)
+                    let c = parse_int_cell(cpage, off)?
+                    if c.key >= target {
+                        hiB = mid
+                    } else {
+                        lo = mid + 1
+                    }
+                }
+                let found = lo
+                let fkey: i64 = 0
+                if found < n {
+                    let off = read_ptr(cpage, hoff, true, found)
+                    let c = parse_int_cell(cpage, off)?
+                    fkey = c.key
+                }
+                let step = Step {
+                    pgno: pgno,
+                    idx: found,
+                    via_rightmost: found == n,
+                    key: fkey,
+                }
+                path.push(step)
+                if found < n {
+                    let off = read_ptr(cpage, hoff, true, found)
+                    let c = parse_int_cell(cpage, off)?
+                    pgno = c.child
+                    continue
+                }
+                let rc = read_right(cpage, hoff)
+                if rc != 0 {
+                    pgno = rc
+                    continue
+                }
+                // Stuck: no rightmost child — fall through to the owned
+                // path, which returns this page located.
+            }
+        }
+        let page = store.read_page(pgno)?
         let flags = page[hoff]
         if flags == FLAG_LEAF {
             let n = read_ncell(page, hoff)
-            let idx: u64 = 0
-            while idx < n {
-                let off = read_ptr(page, hoff, false, idx)
+            // Binary search (lower_bound): first cell with rowid >= target.
+            // The linear scan decoded every cell from 0 on each descent —
+            // for a rightmost append (sequential inserts) that was O(ncell)
+            // parse_leaf_cell calls per insert.
+            let lo: u64 = 0
+            let hiB = n
+            while lo < hiB {
+                let mid = lo + (hiB - lo) / 2
+                let off = read_ptr(page, hoff, false, mid)
                 let c = parse_leaf_cell(page, off, ps, maxl, minl)?
                 if c.rowid >= target {
-                    break
+                    hiB = mid
+                } else {
+                    lo = mid + 1
                 }
-                idx += 1
             }
-            return Located { leaf_pgno: pgno, page: page, idx: idx, path: path }
+            return Located { leaf_pgno: pgno, page: page, idx: lo, path: path }
         }
         if flags != FLAG_INTERIOR {
             fail BTreeError.Corrupted { what: "bad page flags" }
         }
         let n = read_ncell(page, hoff)
-        let found = n
-        let fkey: i64 = 0
-        let i: u64 = 0
-        while i < n {
-            let off = read_ptr(page, hoff, true, i)
+        // Binary search (lower_bound) for the first cell with key >= target;
+        // the linear version decoded every interior cell on each descent.
+        let lo: u64 = 0
+        let hiB = n
+        while lo < hiB {
+            let mid = lo + (hiB - lo) / 2
+            let off = read_ptr(page, hoff, true, mid)
             let c = parse_int_cell(page, off)?
             if c.key >= target {
-                found = i
-                fkey = c.key
-                break
+                hiB = mid
+            } else {
+                lo = mid + 1
             }
-            i += 1
+        }
+        let found = lo
+        let fkey: i64 = 0
+        if found < n {
+            let off = read_ptr(page, hoff, true, found)
+            let c = parse_int_cell(page, off)?
+            fkey = c.key
         }
         let step = Step {
             pgno: pgno,

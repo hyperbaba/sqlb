@@ -258,6 +258,19 @@ pub fn Store.read_page(mut s: Store, pgno: u64) -> Vec<u8> needs { std.os.Libc, 
     p
 }
 
+/// Borrow a CACHED page without cloning it; `.None` when the page is not
+/// in the cache or beyond the file length. Read-only navigation (tree
+/// descents) uses this to walk interior pages at zero copy cost — the
+/// 4KB Vec clone per page touch dominated seek/insert descents. Callers
+/// that mutate the page still go through read_page, and the view's loan
+/// must end before any call that could insert into the cache.
+pub fn Store.peek_page(s: Store, pgno: u64) -> Option<view Vec<u8>> {
+    if pgno == 0 || pgno > s.npages {
+        return .None
+    }
+    return s.cache.get_view(pgno)
+}
+
 /// Stage a full page for writing; it reaches the file at commit.
 pub fn Store.write_page(mut s: Store, pgno: u64, move bytes: Vec<u8>) fails { StoreError } {
     if bytes.len() != s.page_size {

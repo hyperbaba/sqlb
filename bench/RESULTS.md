@@ -190,6 +190,29 @@ insert-autocommit 0.0006x. What closed each gap:
     small-record tables (500+ rows) failed UPDATE outright; the bench's
     larger-record data never hit it. The walks now empty the overflowing
     leaf and re-insert its rows through the ordinary splitting path.
+11. **Binary-searched table descent** (`descend`): the index descent was
+    already lower_bound-searched, but the table b-tree still scanned every
+    interior and leaf cell linearly from 0 to find the insert/lookup point.
+    For a rightmost append (sequential INSERT — the bulk-write shape) that
+    was O(ncell) cell decodes per row. Both scans are now binary searches;
+    the located cell's key is re-parsed once. insert-txn (20k rows) ~93 ms
+    → ~53 ms — the single largest write-path win after the fused rewrite.
+12. **Profile-guided optimization** (`scripts/pgo.sh`): instrumented build
+    → run the write/read workloads + correctness batteries → merge
+    `.profraw` → rebuild with `--pgo use=`. ~10% on insert/write paths with
+    zero source changes; the script is the reproducible build. (A bare
+    `llvm-profdata` on PATH can be another LLVM — e.g. the Android NDK —
+    and reject the profile format; the script prefers the versioned system
+    one.)
+13. **Zero-clone page navigation + copy-free statements** (`peek_page`,
+    borrowed-schema `execute`): `read_page` returns an owned `Vec`, so every
+    descent cloned each page it touched. Interior pages are pure navigation,
+    so `descend` now walks them on a borrowed view (`Store.peek_page`) and
+    clones only the leaf it hands back for surgery. Separately, `execute`
+    took the schema by value, so every statement of a script paid a full
+    schema clone; DML now borrows it (DDL, which replaces the schema, is
+    handled by the db layer and is the only path that clones — rare).
+    Together ~53 ms → ~49 ms on insert-txn.
 
 ## Fairness notes
 

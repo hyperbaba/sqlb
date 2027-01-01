@@ -1059,50 +1059,34 @@ priv fn exec_delete(mut store: sqlb.store.Store, tbl: sqlb.schema.Table, del: sq
 // entry point
 // ---------------------------------------------------------------------------
 
-/// Run one parsed statement. `sql` is the statement's original text —
-/// CREATE TABLE stores it verbatim in sqlite_master, as SQLite does.
-/// Returns the (possibly new) schema and the statement's result.
-pub fn execute(mut store: sqlb.store.Store, move schema: sqlb.schema.Schema, stmt: sqlb.parser.Stmt, sql: str) -> (sqlb.schema.Schema, StmtResult) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.schema.SchemaError, ExecError } {
-    if stmt is .CreateTable(ct) {
-        let s2 = sqlb.schema.create_table(mut store, move schema, ct, sql)?
-        return (s2, .Done)
-    }
-    if stmt is .CreateIndex(ci) {
-        let s2 = sqlb.schema.create_index(mut store, move schema, ci, sql)?
-        return (s2, .Done)
-    }
-    if stmt is .DropTable { name, if_exists } {
-        let s2 = sqlb.schema.drop_table(mut store, move schema, name, if_exists)?
-        return (s2, .Done)
-    }
-    if stmt is .DropIndex { name, if_exists } {
-        let s2 = sqlb.schema.drop_index(mut store, move schema, name, if_exists)?
-        return (s2, .Done)
-    }
+/// DML execution: the schema is only read (DDL is handled by the db layer,
+/// which owns the replacement), so it is borrowed — a script of N statements
+/// no longer pays N schema clones. Returns the statement's result.
+pub fn execute(mut store: sqlb.store.Store, schema: sqlb.schema.Schema, stmt: sqlb.parser.Stmt) -> StmtResult needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, ExecError } {
     if stmt is .Insert(ins) {
         let tbl = table_of(schema, ins.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_insert(mut store, tbl, ins, tixs.view_of())?
-        return (schema, .Changes(n))
+        return .Changes(n)
     }
     if stmt is .Select(sel) {
         let tbl = table_of(schema, sel.table)?
         let tixs = table_tindexes(schema, tbl)?
         let r = exec_select(mut store, tbl, sel, tixs.view_of())?
-        return (schema, r)
+        return r
     }
     if stmt is .Update(upd) {
         let tbl = table_of(schema, upd.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_update(mut store, tbl, upd, tixs.view_of())?
-        return (schema, .Changes(n))
+        return .Changes(n)
     }
     if stmt is .Delete(del) {
         let tbl = table_of(schema, del.table)?
         let tixs = table_tindexes(schema, tbl)?
         let n = exec_delete(mut store, tbl, del, tixs.view_of())?
-        return (schema, .Changes(n))
+        return .Changes(n)
     }
-    // Transaction statements are handled by the db layer.
-    return (schema, .Done)
+    // Transaction and DDL statements are handled by the db layer.
+    return .Done
 }

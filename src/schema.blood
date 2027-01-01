@@ -592,6 +592,19 @@ pub fn reload(mut store: sqlb.store.Store, move schema: Schema) -> Schema needs 
     return load(mut store)?
 }
 
+/// Pick up schema changes WITHOUT copying: when the on-disk cookie matches
+/// the cache the schema is untouched, otherwise it is reloaded in place.
+/// reload() hands back an owned Schema, which made every statement of a
+/// script pay a full schema clone; this mutates the caller's in place, so
+/// a long script pays for schema handling only when the schema changes.
+pub fn reload_in_place(mut store: sqlb.store.Store, mut schema: Schema) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, SchemaError } {
+    let cookie = sqlb.store.Store.schema_cookie(store)
+    if cookie == schema.cookie {
+        return
+    }
+    schema = load(mut store)?
+}
+
 /// CREATE TABLE: allocate the table's b-tree root, write the sqlite_master
 /// row (with the caller's sql text, exactly as SQLite stores it), bump the
 /// schema cookie, and update the cache. `sql` is what goes into

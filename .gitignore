@@ -1,4 +1,4 @@
-.blood/
+.Blood/
 *.exe
 *.dll
 *.pdb
@@ -7,6 +7,6 @@
 *.o
 *.obj
 /sqlb
-/bench/work/
-/sqlb
 /sqlb.*
+/bench/work/
+/scripts/pgo-work/

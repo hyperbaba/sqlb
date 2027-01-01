@@ -20,7 +20,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/parse.y` (LALR) | `src/parser.blood` | Hand-written recursive-descent parser (Blood has no grammar generator; the AST is the same shape parse.y produces) |
 | `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs |
 | `src/main.c`, `src/shell.c` | `main.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages |
-| `sqlite3.h` API | `src/db.blood` | `Db` facade: open / run / run_script / close, statement splitting (quote- and comment-aware), autocommit + transaction control |
+| `sqlite3.h` API | `src/db.blood` | `Db` facade: open / run / run_script / close, statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying |
 
 ## B-tree design (sqlb's balance, vs SQLite's)
 
@@ -60,6 +60,12 @@ Consequences that differ from `btree.c`:
   slot at the new right half. A table's rootpgno is therefore stable
   across every insert and `sqlite_master` never needs a rootpage update —
   matching SQLite (verified: a root stays page 2 across 10k rows).
+- Descents are **binary-searched** at every level (first cell with key ≥
+  target), never scanned linearly — a rightmost append (sequential insert)
+  is O(log n) cell decodes, not O(ncell). Interior pages are navigated on a
+  **borrowed view** of the cached page (`Store.peek_page`, zero clones);
+  only the leaf handed back for surgery is cloned. (Index descents do the
+  same over `descend_ix`.)
 
 ## Index b-trees (format, X1–X5, and the operations on them)
 
