@@ -211,3 +211,63 @@ test "type names and rendering" {
     assert int_to_text(0) == "0"
     assert int_to_text(-9223372036854775808) == "-9223372036854775808"
 }
+test "fuzz real_to_text fast vs exact" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let fails: u64 = 0
+        let shown: u64 = 0
+        // 1. bench-shaped values (the scan workload's REALs)
+        let i: u64 = 0
+        while i < 50000 {
+            let r = i.to_f64() * 1.1 + 0.05
+            let a = real_to_text(r)
+            let b = real_to_text_exact(r)
+            if a != b {
+                fails += 1
+                if shown < 5 { std.os.print("MISMATCH bench i=${i}: '${a}' vs '${b}'\n")?; shown += 1 }
+            }
+            let a2 = real_to_text(-r)
+            let b2 = real_to_text_exact(-r)
+            if a2 != b2 { fails += 1 }
+            i += 1
+        }
+        // 2. random normal doubles across all binades (sign included)
+        let seed: u64 = 0x243F6A8885A308D3
+        let j: u64 = 0
+        while j < 300000 {
+            // xorshift64 (no overflow traps)
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            let mant = seed & 0x000fffffffffffff
+            let exp = (seed >> 20) & 0x7ff
+            let exp_f = if exp == 0 || exp == 0x7ff { 100 } else { exp }
+            let bits = (exp_f << 52) | mant
+            if (seed >> 63) == 1 {
+                bits = bits | 0x8000000000000000
+            }
+            let x = std.f64.from_bits(bits)
+            let a = real_to_text(x)
+            let b = real_to_text_exact(x)
+            if a != b {
+                fails += 1
+                if shown < 10 { std.os.print("MISMATCH rand bits=${bits}: '${a}' vs '${b}'\n")?; shown += 1 }
+            }
+            j += 1
+        }
+        // 3. structured edges: pinned values, guard boundaries, rounding edges
+        let edges: Vec<f64> = [2.0, 1.5, 0.1, 0.5, 100.0, -0.5, 1.0 / 3.0, 1e15, 1e21, 1e100, 1e300, 1e-7, 1e-308, 3e-5, 2.5e-10, 0.0001, 0.000123, 1234567890123456.0, 12345678901234567.0, 123456789012345678.0, 9007199254740993.0, 1.7976931348623157e308, 5e-324, -0.0, std.f64.INFINITY, std.f64.NEG_INFINITY, std.f64.NAN, 1e-15, 1e-16, 1e17, 1e18, 999999999999999.0, 999999999999999.5, 1.0000000000000005, 0.9999999999999995, 12345.6789012345, -12345.6789012345, 1.0e-14, 9.99999999999999e17]
+        let k: u64 = 0
+        while k < edges.len() {
+            let x = edges[k]
+            let a = real_to_text(x)
+            let b = real_to_text_exact(x)
+            if a != b {
+                fails += 1
+                std.os.print("MISMATCH edge k=${k}: '${a}' vs '${b}'\n")?
+            }
+            k += 1
+        }
+        std.os.print("fuzz real_to_text: fails=${fails}\n")?
+        assert fails == 0
+    }
+}

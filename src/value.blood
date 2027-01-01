@@ -724,13 +724,263 @@ priv fn push_digits_trimmed(mut out: std.bytes.Bytes, ds: [u8], from: u64) {
     }
 }
 
+/// 10^k as an f64 for k in [-4, 31] (the exponents the fast path needs).
+/// Exact for 10^0..10^22; the nearest double above that (and below 10^0) —
+/// callers carry that ~2^-53 relative error in their boundary margins.
+priv fn pow10_f(k: i64) -> f64 {
+    if k == 0 {
+        return 1.0
+    }
+    if k == -4 { return 1e-4 }
+    if k == -3 { return 1e-3 }
+    if k == -2 { return 1e-2 }
+    if k == -1 { return 1e-1 }
+    if k == 1 { return 1e1 }
+    if k == 2 { return 1e2 }
+    if k == 3 { return 1e3 }
+    if k == 4 { return 1e4 }
+    if k == 5 { return 1e5 }
+    if k == 6 { return 1e6 }
+    if k == 7 { return 1e7 }
+    if k == 8 { return 1e8 }
+    if k == 9 { return 1e9 }
+    if k == 10 { return 1e10 }
+    if k == 11 { return 1e11 }
+    if k == 12 { return 1e12 }
+    if k == 13 { return 1e13 }
+    if k == 14 { return 1e14 }
+    if k == 15 { return 1e15 }
+    if k == 16 { return 1e16 }
+    if k == 17 { return 1e17 }
+    if k == 18 { return 1e18 }
+    if k == 19 { return 1e19 }
+    if k == 20 { return 1e20 }
+    if k == 21 { return 1e21 }
+    if k == 22 { return 1e22 }
+    if k == 23 { return 1e23 }
+    if k == 24 { return 1e24 }
+    if k == 25 { return 1e25 }
+    if k == 26 { return 1e26 }
+    if k == 27 { return 1e27 }
+    if k == 28 { return 1e28 }
+    if k == 29 { return 1e29 }
+    if k == 30 { return 1e30 }
+    if k == 31 { return 1e31 }
+    return 0.0
+}
+
+/// One candidate decimal exponent for the fast path: verify it by the scale
+/// of P = a × 10^(15-cand) (must land strictly inside [10^14, 10^15) — only
+/// the correct exponent does), then decide the 15th-digit rounding from
+/// frac(P) vs 0.5. The f64 computation's total error is ≤ ~2·2^-53 relative
+/// to P (the power-of-ten literal plus the product rounding), so outside a
+/// 2.5e-16·P band around 0.5 the decision cannot flip; inside it, give up
+/// (.None) and let the caller use the exact digits.
+priv fn round15_cand(a: f64, cand: i64) -> Option<(str, i64)> {
+    if cand < -16 || cand > 19 {
+        return .None
+    }
+    let R = pow10_f(15 - cand)
+    let P = a * R
+    if P < 1e14 * (1.0 + 4e-15) || P >= 1e15 * (1.0 - 4e-15) {
+        return .None
+    }
+    let pf = P.to_i64()
+    let frac = P - pf.to_f64()
+    let band = P * 2.5e-16
+    if frac > 0.5 - band && frac < 0.5 + band {
+        return .None
+    }
+    if frac >= 0.5 {
+        if pf + 1 == 1000000000000000 {
+            // Rounding carried past 15 nines: 0.1000... × 10^(cand+1).
+            return .Some(("100000000000000", cand + 1))
+        }
+        return .Some((int_to_text(pf + 1), cand))
+    }
+    return .Some((int_to_text(pf), cand))
+}
+
+/// SQLite %!.15g fast path: the 15-significant-digit rounding of a (a > 0,
+/// normal, within [1e-15, 1e18)) in f64 arithmetic alone. Returns
+/// (digits, e0) — 15 decimal digits, no leading zero, and the decimal
+/// exponent with a = 0.digits × 10^e0 — already rounded, or .None when the
+/// value sits too close to a rounding boundary for f64 to decide.
+///
+/// The candidate exponents come from the binary exponent: log10(a) =
+/// (e2+53)·log10(2) + log10(m/2^53) and the second term lies in
+/// [-0.302, 0), so e0 ∈ {floor(g), floor(g)+1} with g = (e2+53)·log10(2);
+/// the scale check in round15_cand picks the right one.
+priv fn real_round15_fast(a: f64, e2: i64) -> Option<(str, i64)> {
+    let g = (e2 + 53).to_f64() * 0.30102999566398114
+    let c0 = g.to_i64()
+    // to_i64 truncates toward zero; step down for a true floor.
+    let c0f = if c0.to_f64() > g { c0 - 1 } else { c0 }
+    if round15_cand(a, c0f) is .Some(r) {
+        return .Some(r)
+    }
+    return round15_cand(a, c0f + 1)
+}
+
+/// The rendering tail shared by both real_to_text paths: format the
+/// 15-significant-digit digits (ds, no leading zero) and decimal exponent e
+/// (a = 0.ds × 10^e) the way SQLite's %!.15g display does.
+priv fn finish_real(ds: Vec<u8>, e: i64, neg: bool) -> str {
+    let sci = e - 1
+    let out = std.bytes.Bytes.new()
+    if neg {
+        out.push_byte('-')
+    }
+    if sci < -4 || sci >= 15 {
+        // Exponential form: d.ddd e±dd (mantissa keeps ≥1 decimal digit).
+        out.push_byte(ds[0])
+        out.push_byte('.')
+        push_digits_trimmed(mut out, ds, 1)
+        out.push_str("e")
+        if sci < 0 {
+            out.push_byte('-')
+        } else {
+            out.push_byte('+')
+        }
+        let mag = if sci < 0 { -sci } else { sci }
+        if mag >= 100 {
+            out.push_byte((mag / 100).to_u8() + '0')
+            out.push_byte(((mag / 10) % 10).to_u8() + '0')
+            out.push_byte((mag % 10).to_u8() + '0')
+        } else if mag >= 10 {
+            out.push_byte((mag / 10).to_u8() + '0')
+            out.push_byte((mag % 10).to_u8() + '0')
+        } else {
+            out.push_byte('0')
+            out.push_byte(mag.to_u8() + '0')
+        }
+    } else if e <= 0 {
+        // Fixed form below 1: 0.000ddd
+        out.push_byte('0')
+        out.push_byte('.')
+        let z: i64 = 0
+        let k = z
+        while k < -e {
+            out.push_byte('0')
+            k += 1
+        }
+        push_digits_trimmed(mut out, ds, 0)
+    } else {
+        // Fixed form: integer part padded to e digits, fraction trimmed.
+        let k: u64 = 0
+        while k < e.to_u64() {
+            if k < ds.len() {
+                out.push_byte(ds[k])
+            } else {
+                out.push_byte('0')
+            }
+            k += 1
+        }
+        out.push_byte('.')
+        if ds.len() > e.to_u64() {
+            push_digits_trimmed(mut out, ds, e.to_u64())
+        } else {
+            out.push_byte('0')
+        }
+    }
+    // Pure ASCII by construction; Malformed is unreachable.
+    out.to_str() ?? ""
+}
+
 /// Render an f64 exactly like SQLite's "%!.15g" (vdbeMemRenderNum):
 /// 15 significant digits taken from the *exact* binary value via BigInt
 /// (5e-324 prints as 4.94065645841247e-324, not 5e-324), %g switching at
 /// exponent < -4 or >= 15, trailing zeros trimmed but the mantissa always
 /// keeps one decimal digit: 2.0 -> "2.0", 1e100 -> "1.0e+100",
 /// 1e-7 -> "1.0e-07", 1/3 -> "0.333333333333333".
+///
+/// The 15-digit rounding itself goes through the f64 fast path
+/// (real_round15_fast) when the value is not near a rounding boundary;
+/// the exact BigInt digits below are the fallback (and the only path for
+/// values outside the fast path's range). Both produce the same (digits,
+/// e0) pair, so the rendering tail is shared.
 pub fn real_to_text(r: f64) -> str {
+    if r != r {
+        return "NaN"
+    }
+    if r == std.f64.INFINITY {
+        return "Inf"
+    }
+    if r == std.f64.NEG_INFINITY {
+        return "-Inf"
+    }
+    if r == 0.0 {
+        // Covers -0.0: the reference prints "0.0".
+        return "0.0"
+    }
+    let neg = r < 0.0
+    let a: f64 = if neg { -r } else { r }
+    // Exact decomposition a = m × 2^e2 with m a 53-bit integer.
+    let bits = std.f64.to_bits(a)
+    let exp_field = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000fffffffffffff
+    let m_e2: (u64, i64) = if exp_field == 0 {
+        (mant, -1074)
+    } else {
+        (mant | 0x0010000000000000, exp_field.to_i64() - 1075)
+    }
+    let m = m_e2.0
+    let e2 = m_e2.1
+    // Fast path: f64 15-significant-digit rounding (see real_round15_fast);
+    // on success the digits are already rounded and the tail renders them.
+    if a >= 1e-15 && a < 1e18 {
+        if real_round15_fast(a, e2) is .Some(fe) {
+            let fds: Vec<u8> = std.bytes.of_str(fe.0)
+            return finish_real(fds, fe.1, neg)
+        }
+    }
+    // Exact decimal digits: value = 0.<digits> × 10^e, no leading zeros.
+    // e2 >= 0: digits of m×2^e2, e = len.
+    // e2 < 0:  digits of m×5^(-e2), e = len - (-e2).
+    let big_m = std.bigint.BigInt.from_u64(m)
+    let digits_e = if e2 >= 0 {
+        let p = pow_int(2, e2.to_u64())
+        let ds = std.bigint.BigInt.to_str(std.bigint.BigInt.mul(big_m, p))
+        let ln = ds.len().to_i64()
+        (ds, ln)
+    } else {
+        let p = pow_int(5, (0 - e2).to_u64())
+        let ds = std.bigint.BigInt.to_str(std.bigint.BigInt.mul(big_m, p))
+        let ln = ds.len().to_i64() - (0 - e2)
+        (ds, ln)
+    }
+    let digits = digits_e.0
+    let e0 = digits_e.1
+    let ds: Vec<u8> = std.bytes.of_str(digits)
+    let e = e0
+    // Round to at most 15 significant digits.
+    if ds.len() > 15 {
+        if rounds_up(ds) {
+            let i: u64 = 14
+            loop {
+                if ds[i] == '9' {
+                    ds[i] = '0'
+                    if i == 0 {
+                        ds[0] = '1'
+                        e += 1
+                        break
+                    }
+                    i -= 1
+                } else {
+                    ds[i] = ds[i] + 1
+                    break
+                }
+            }
+        }
+        ds = ds[0..15].to_vec()
+    }
+    return finish_real(ds, e, neg)
+}
+
+/// The exact-digit reference implementation (no f64 fast path): the
+/// original BigInt algorithm real_to_text grew out of. Kept as the
+/// in-process oracle the fuzz test compares real_to_text against.
+pub fn real_to_text_exact(r: f64) -> str {
     if r != r {
         return "NaN"
     }
@@ -797,65 +1047,7 @@ pub fn real_to_text(r: f64) -> str {
         }
         ds = ds[0..15].to_vec()
     }
-    let sci = e - 1
-    let out = std.bytes.Bytes.new()
-    if neg {
-        out.push_byte('-')
-    }
-    if sci < -4 || sci >= 15 {
-        // Exponential form: d.ddd e±dd (mantissa keeps ≥1 decimal digit).
-        out.push_byte(ds[0])
-        out.push_byte('.')
-        push_digits_trimmed(mut out, ds, 1)
-        out.push_str("e")
-        if sci < 0 {
-            out.push_byte('-')
-        } else {
-            out.push_byte('+')
-        }
-        let mag = if sci < 0 { -sci } else { sci }
-        if mag >= 100 {
-            out.push_byte((mag / 100).to_u8() + '0')
-            out.push_byte(((mag / 10) % 10).to_u8() + '0')
-            out.push_byte((mag % 10).to_u8() + '0')
-        } else if mag >= 10 {
-            out.push_byte((mag / 10).to_u8() + '0')
-            out.push_byte((mag % 10).to_u8() + '0')
-        } else {
-            out.push_byte('0')
-            out.push_byte(mag.to_u8() + '0')
-        }
-    } else if e <= 0 {
-        // Fixed form below 1: 0.000ddd
-        out.push_byte('0')
-        out.push_byte('.')
-        let z: i64 = 0
-        let k = z
-        while k < -e {
-            out.push_byte('0')
-            k += 1
-        }
-        push_digits_trimmed(mut out, ds, 0)
-    } else {
-        // Fixed form: integer part padded to e digits, fraction trimmed.
-        let k: u64 = 0
-        while k < e.to_u64() {
-            if k < ds.len() {
-                out.push_byte(ds[k])
-            } else {
-                out.push_byte('0')
-            }
-            k += 1
-        }
-        out.push_byte('.')
-        if ds.len() > e.to_u64() {
-            push_digits_trimmed(mut out, ds, e.to_u64())
-        } else {
-            out.push_byte('0')
-        }
-    }
-    // Pure ASCII by construction; Malformed is unreachable.
-    out.to_str() ?? ""
+    return finish_real(ds, e, neg)
 }
 
 /// SQLite's value→text conversion (CAST AS TEXT / TEXT-affinity stringify /
@@ -877,6 +1069,33 @@ pub fn value_display(move v: Value) -> str {
         .Null => ""
         .Blob(b) => "x'${std.enc.hex_str(b.view_of())}'"
         other => value_to_text(other)
+    }
+}
+
+/// Push `v`'s CLI display text straight into `out` — the list-mode cell
+/// writer. Unlike value_display it borrows the value and writes numbers
+/// in place: no intermediate string and no Value clone for the per-cell
+/// loop that renders every row (Int/Text cells cost zero allocations).
+pub fn value_push_into(v: Value, mut out: std.bytes.Bytes) {
+    if v is .Null {
+        return
+    }
+    if v is .Text(t) {
+        out.push_str(t)
+        return
+    }
+    if v is .Int(i) {
+        out.push_i64(i)
+        return
+    }
+    if v is .Real(r) {
+        out.push_str(real_to_text(r))
+        return
+    }
+    if v is .Blob(b) {
+        out.push_str("x'")
+        out.push_str(std.enc.hex_str(b.view_of()))
+        out.push_str("'")
     }
 }
 

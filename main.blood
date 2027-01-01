@@ -56,7 +56,7 @@ priv fn print_result(r: sqlb.exec.StmtResult, mut out: std.bytes.Bytes) {
                 if j > 0 {
                     out.push_str("|")
                 }
-                out.push_str(sqlb.value.value_display(rows[i][j].clone()))
+                sqlb.value.value_push_into(rows[i][j], mut out)
                 j += 1
             }
             out.push_str("\n")
@@ -206,13 +206,25 @@ priv fn repl(mut db: sqlb.db.Db) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc,
             done = true
         }
         if line_o is .Some(line) {
-            pending.push(line)
-            pending.push("\n")
-            if sqlb.db.stmt_complete(pending) {
-                run_catched(mut db, pending, mut out)
-                pending = ""
+            // Single-line fast path: an empty accumulator plus a complete
+            // line is one or more whole statements — run them directly,
+            // without the accumulate-then-split detour. (scan_sql treats a
+            // trailing "\n" as whitespace, so this is exactly the case the
+            // general path below would run immediately.)
+            if pending.is_empty() && sqlb.db.stmt_complete(line) {
+                run_catched(mut db, line, mut out)
                 if out.len() > 65536 {
                     flush_out(mut out)?
+                }
+            } else {
+                pending.push(line)
+                pending.push("\n")
+                if sqlb.db.stmt_complete(pending) {
+                    run_catched(mut db, pending, mut out)
+                    pending = ""
+                    if out.len() > 65536 {
+                        flush_out(mut out)?
+                    }
                 }
             }
         }

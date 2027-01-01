@@ -223,6 +223,22 @@ insert-autocommit 0.0006x. What closed each gap:
     PGO A/B, -12%). (`insert_cell_at` keeps its clones: Blood cannot move
     elements out of a list under a conditional, and its cost is amortized —
     one list per split.)
+15. **f64 fast path for float rendering** (`real_round15_fast`): the scan
+    workload's allocation profile showed SQLite's %.15g renderer — exact
+    decimal digits of the binary value via BigInt — costing 296 ns per
+    REAL, 87% of it the BigInt power/multiply chain, and REALs being 47%
+    of the whole scan. The 15-significant-digit rounding now happens in
+    f64 arithmetic: the candidate decimal exponent comes from the binary
+    exponent and is verified by the scale of `a·10^(15-e0)` (only the
+    correct exponent lands in [10^14, 10^15)); the rounding decision
+    carries a 2-ulp boundary band around frac = 0.5 — outside it the f64
+    error provably cannot flip the decision, inside it the exact BigInt
+    path takes over (and remains the only path outside the fast range).
+    329 → 76 ns per value; scan 14.3 → 10.9 ms — parity with SQLite's
+    fetchall. Verified by a fuzz test comparing both paths over 400k
+    doubles (bench-shaped values, all binades, rounding/guard edges):
+    zero mismatches. The exact implementation stays in-tree as the oracle
+    (`real_to_text_exact`).
 
 Per-statement cost breakdown (release build, 20k-statement scripts):
 REPL machinery (line scan, accumulation, statement split) ~0.1 µs;
