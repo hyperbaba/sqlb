@@ -1,0 +1,29 @@
+#!/bin/sh
+# Build the C ABI shared library and run the C API test against it.
+#
+# The test exercises the full surface (open/create/insert/select/error
+# codes/errmsg/truncation/transactions/close/reopen, plus a python-written
+# database in the reverse direction) and needs a C compiler.
+set -e
+cd "$(dirname "$0")/.."
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+blood build --emit cdylib --emit-header "$WORK/sqlb.h" -o "$WORK/libsqlb.so" >/dev/null
+
+# The fixture the reverse-direction test reads: written by CPython sqlite3.
+python3 - "$WORK/capirev.db" <<'PY'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("CREATE TABLE t2(id INTEGER PRIMARY KEY, s TEXT, f REAL)")
+c.executemany("INSERT INTO t2 VALUES (?, ?, ?)",
+              [(1, "alpha", 1.5), (2, None, -0.5), (3, "gamma", 123456.789)])
+c.execute("CREATE INDEX ix2 ON t2(s)")
+c.commit()
+c.close()
+PY
+
+cc tests/capi_test.c -I"$WORK" -L"$WORK" -lsqlb -o "$WORK/capi_test" \
+    -Wl,-rpath,"$WORK"
+cd "$WORK"
+./capi_test

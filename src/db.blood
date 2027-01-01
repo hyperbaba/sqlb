@@ -161,24 +161,43 @@ priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str) -> sqlb.exec.Stmt
     // DDL statements replace the schema, so they hand the schema functions
     // an owned copy. DDL is rare (a handful of statements per script), so
     // the clone here keeps the DML path below copy-free.
+    //
+    // DDL commits like DML: its dirty pages (the sqlite_master row, any
+    // index b-tree pages) must reach the file before the statement returns.
+    // Without the commit they ride in the page cache until the next DML —
+    // and a BEGIN...ROLLBACK after them wipes the cache (rollback clears
+    // all dirty pages), losing the DDL. Inside an explicit transaction the
+    // commit is skipped; the enclosing COMMIT writes it.
     if stmt is .CreateTable(ct) {
         let s2 = sqlb.schema.create_table(mut db.store, db.schema.clone(), ct, sql)?
         db.schema = sqlb.schema.reload(mut db.store, s2)?
+        if !sqlb.store.Store.in_transaction(db.store) {
+            sqlb.store.Store.commit(mut db.store)?
+        }
         return sqlb.exec.StmtResult.Done
     }
     if stmt is .CreateIndex(ci) {
         let s2 = sqlb.schema.create_index(mut db.store, db.schema.clone(), ci, sql)?
         db.schema = sqlb.schema.reload(mut db.store, s2)?
+        if !sqlb.store.Store.in_transaction(db.store) {
+            sqlb.store.Store.commit(mut db.store)?
+        }
         return sqlb.exec.StmtResult.Done
     }
     if stmt is .DropTable { name, if_exists } {
         let s2 = sqlb.schema.drop_table(mut db.store, db.schema.clone(), name, if_exists)?
         db.schema = sqlb.schema.reload(mut db.store, s2)?
+        if !sqlb.store.Store.in_transaction(db.store) {
+            sqlb.store.Store.commit(mut db.store)?
+        }
         return sqlb.exec.StmtResult.Done
     }
     if stmt is .DropIndex { name, if_exists } {
         let s2 = sqlb.schema.drop_index(mut db.store, db.schema.clone(), name, if_exists)?
         db.schema = sqlb.schema.reload(mut db.store, s2)?
+        if !sqlb.store.Store.in_transaction(db.store) {
+            sqlb.store.Store.commit(mut db.store)?
+        }
         return sqlb.exec.StmtResult.Done
     }
     // DML: the schema is only read — no per-statement copy. reload_in_place

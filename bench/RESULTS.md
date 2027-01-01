@@ -262,6 +262,25 @@ insert-autocommit 0.0006x. What closed each gap:
     gaining only ~4% on scan. The build stays `--release --pgo use=`.
     Lesson recorded the hard way: **A/B benchmarks must interleave** —
     sequential blocks on this box drift 10-20% within minutes.
+18. **C API (cdylib) — and the engine bug it found**: `src/capi.blood`
+    exposes sqlb as a shared library (opaque handles, exec-with-errmsg,
+    result accessors; strings out through caller buffers — see
+    ARCHITECTURE.md "C API"). Building it surfaced a real correctness
+    bug: **DDL statements did not autocommit**. The DML path commits per
+    statement, but the four DDL branches of `run_stmt` returned without
+    one — their dirty pages (the `sqlite_master` row, index b-tree pages)
+    rode in the page cache until the next DML committed them. A
+    `BEGIN…ROLLBACK` after a DDL then wiped the cache (rollback clears
+    *all* dirty pages, by design — safe only once DDL is committed) and
+    the DDL was lost from the file. The batteries missed it because
+    close-time commit normally rescued the pages; the C API's
+    exec-per-script kept DDL uncommitted across scripts and a rollback
+    exposed it (an index vanished; found by strace: the index page and
+    the cookie=2 header were written at *close*, not at CREATE INDEX).
+    Fix: DDL commits like DML (skipped inside an explicit transaction).
+    Regression test: `blood test` "DDL survives a following
+    BEGIN/ROLLBACK". DDL is rare, so the extra commit is noise on the
+    benchmarks; the CLI is unaffected in practice (close always commits).
 
 Per-statement cost breakdown (release build, 20k-statement scripts):
 tty REPL machinery (line scan, accumulation, statement split) ~0.1 µs —

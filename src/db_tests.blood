@@ -1011,3 +1011,45 @@ test "python interop: python-written indexes load; sqlb indexes are valid to pyt
         assert (text.find("USING INDEX") ?? u64.MAX) != u64.MAX
     }
 }
+
+test "DDL survives a following BEGIN/ROLLBACK" {
+    // Regression: DDL statements commit like DML. Before the fix the
+    // CREATE INDEX dirty pages (sqlite_master row + index b-tree) stayed
+    // in the page cache until the next DML committed them, and a
+    // BEGIN...ROLLBACK after the DDL cleared the cache — losing the index
+    // from the file. (Found through the C API: exec-per-script kept each
+    // script's DDL uncommitted across scripts.)
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-exec")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "ddl.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER)")?
+        db.run("INSERT INTO t VALUES (1, 10)")?
+        db.run("INSERT INTO t VALUES (2, 20)")?
+        db.run("CREATE INDEX ix ON t(a)")?
+        db.run("BEGIN")?
+        db.run("INSERT INTO t VALUES (3, 30)")?
+        db.run("ROLLBACK")?
+        // The index survived the rollback: dropping it by name succeeds
+        // (it fails with NoSuchIndex when the index was lost).
+        db.run("DROP INDEX ix")?
+        // The rolled-back row is gone, the committed rows are not.
+        let r = db.run("SELECT * FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db)?
+        // Reopen: the file still carries the table and its rows.
+        let db2 = sqlb.db.Db.open(path)?
+        let r2 = db2.run("SELECT * FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db2)?
+    }
+}

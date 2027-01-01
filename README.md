@@ -97,8 +97,9 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain.
 ```sh
 blood build        # produces ./sqlb
 scripts/pgo.sh     # optional: profile-guided build, ~10% faster writes
-blood test         # 111 tests
+blood test         # 112 tests
 python3 bench/bench.py --runs 5 --rows 20000   # reproduce the benchmarks
+scripts/test-capi.sh   # build the shared library + run the C API test
 ```
 
 ```sh
@@ -120,6 +121,52 @@ UPDATE t SET age = 31 WHERE name = 'alice';
 DELETE FROM t WHERE age > 30;
 BEGIN; INSERT INTO t VALUES (3, 'carol', 35); COMMIT;    -- ROLLBACK also works
 ```
+
+## C API (shared library)
+
+sqlb builds as a `cdylib` with a generated header — link it from C, C++,
+Rust, or anything else with a C ABI:
+
+```sh
+blood build --emit cdylib --emit-header sqlb.h -o libsqlb.so
+cc app.c -I. -L. -lsqlb -o app
+```
+
+The surface mirrors sqlite3.h where it makes sense — an opaque handle,
+exec-with-error-message, result-set accessors — without a cursor/step
+(sqlb has no VDBE; a statement runs to completion and its result stays
+readable until the next exec):
+
+```c
+#include "sqlb.h"
+uint64_t db = sqlb_open("test.db");                 // 0 = failure
+sqlb_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);");
+sqlb_exec(db, "INSERT INTO t VALUES (1, 42);");
+sqlb_exec(db, "SELECT id, v FROM t;");
+for (int64_t r = 0; r < sqlb_row_count(db); r++) {
+    char buf[64];
+    sqlb_cell_text(db, r, 0, (uint8_t *)buf, sizeof buf);   // "1"
+    sqlb_cell_text(db, r, 1, (uint8_t *)buf, sizeof buf);   // "42"
+    sqlb_cell_type(db, r, 0);                                // 1 = integer
+}
+char err[256];
+if (sqlb_exec(db, "SELECT * FROM nosuch") != 0)
+    printf("%s\n", (sqlb_errmsg(db, (uint8_t *)err, sizeof err), err));
+sqlb_close(db);
+```
+
+Strings go out through caller-provided buffers (NUL-terminated, truncated
+safely, byte count returned) — every pointer the library hands back lives
+in memory the caller owns, so there are no lifetime rules. `sqlb_exec`
+runs whole scripts (statements split at top-level semicolons; the first
+failure stops the script). Files are fully interchangeable with the
+sqlite3 CLI and CPython's `sqlite3` module — same on-disk format, verified
+both directions. Known limits: single-threaded per connection (handles are
+pinned to the opening thread), no aggregates/EXPLAIN/PRAGMA (the engine's
+SQL surface, see ARCHITECTURE.md).
+
+`scripts/test-capi.sh` builds the library and runs the full C test
+(`tests/capi_test.c`).
 
 ## How it works (short version)
 

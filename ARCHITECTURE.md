@@ -20,7 +20,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/parse.y` (LALR) | `src/parser.blood` | Hand-written recursive-descent parser (Blood has no grammar generator; the AST is the same shape parse.y produces) |
 | `src/select.c`, `insert.c`, `update.c`, `delete.c`, `where.c` | `src/exec.blood` | Scan-and-filter statement executor (no VDBE): b-tree scan, WHERE evaluation with column affinity, ORDER BY / LIMIT / OFFSET, record rewrite on UPDATE; index narrowing (rowid-alias seek, equality/range seeks on an index's first column) and the bulk index rebuild for indexed-column UPDATEs |
 | `src/main.c`, `src/shell.c` | `main.blood` | CLI: one-shot + REPL, sqlite3-shell list-mode output (`\|`-separated, NULL empty, blobs `x'…'`), friendly per-variant error messages |
-| `sqlite3.h` API | `src/db.blood` | `Db` facade: open / run / run_script / close, statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying |
+| `sqlite3.h` API | `src/db.blood`, `src/capi.blood` | `Db` facade: open / run / run_script / close, statement splitting (quote- and comment-aware), autocommit + transaction control. DDL (which replaces the schema) is handled here; DML borrows the schema (`exec.execute` takes it by read, no per-statement clone), and `schema.reload_in_place` picks up cookie changes without copying. `src/capi.blood` is the C ABI surface (`--emit cdylib --emit-header`): opaque handles over `std.hot` boxes, CStr inputs, caller-buffer string outputs |
 
 ## B-tree design (sqlb's balance, vs SQLite's)
 
@@ -275,8 +275,11 @@ modules above and are the natural next steps.
 - The CLI always prints its REPL prompts (no tty detection); statements end
   at a top-level `;` outside quotes/comments (`src/db.blood`'s splitter,
   which also strips comments and keeps each statement's exact text for
-  `sqlite_master`); everything is autocommitted as it runs, so a `BEGIN`
-  without `COMMIT` at REPL exit is rolled back, like the shell.
+  `sqlite_master`); everything is autocommitted as it runs — DDL commits
+  per statement too (its dirty pages must reach the file before the
+  statement returns: a `BEGIN…ROLLBACK` after it clears the page cache, and
+  uncommitted DDL pages would be lost) — so a `BEGIN` without `COMMIT` at
+  REPL exit is rolled back, like the shell.
 - `blood-lint.json` allows `unwired_export` (the value casts, b-tree
   navigation/verification and store header accessors are tested library
   surface for the next grammar steps) and `silent_catch` (the CLI's
@@ -299,6 +302,36 @@ directions against CPython's `sqlite3` (3.45.1):
   sqlb, and its schema (`CREATE TABLE t(x)`) loads from `sqlite_master`.
 - `sqlite_master.sql` round-trips: sqlb stores each statement's exact text
   (no trailing `;`), python re-parses it and vice versa.
+
+## C API (embedding)
+
+`blood build --emit cdylib --emit-header sqlb.h -o libsqlb.so` turns the
+engine into a shared library (`src/capi.blood`). The surface is the
+sqlite3.h shape minus the cursor: `sqlb_open`/`sqlb_close` (opaque
+`uint64_t` handles over `std.hot` boxes), `sqlb_exec` (whole scripts,
+first-failure-stops, error codes + `sqlb_errmsg`), and the result
+accessors (`sqlb_column_count`/`row_count`/`column_name`/`cell_text`/
+`cell_type`/`changes`) reading the last statement's result.
+
+Two design points worth noting:
+
+- **Strings out go through caller-provided buffers** (`sqlb_cell_text(db,
+  row, col, uint8_t *out, size_t cap)` — NUL-terminated, truncated safely,
+  byte count returned). Blood's `CStr` returns are frame-arena-backed and
+  the checker's region rules only accept a narrow shape; routing every
+  string through memory the caller owns removes the whole lifetime class
+  of questions and costs one `memcpy` per accessor call.
+- **The connection is one boxed struct** (`Conn { db, err, result,
+  changes }`); mutators go through `try_with_box_mut`, readers through
+  `try_with_box`. The last result is stored as the `StmtResult` value
+  itself (an owned move) — accessors pattern-match it inside their
+  closures, so no borrow outlives the call.
+
+Files are fully interchangeable with the CLI and CPython's `sqlite3`
+(verified both directions by `scripts/test-capi.sh` /
+`tests/capi_test.c`). Known limits: one thread per connection (boxes are
+thread-pinned), and the engine's SQL surface (no aggregates/EXPLAIN/
+PRAGMA — see "Scope").
 
 ## Benchmarks
 

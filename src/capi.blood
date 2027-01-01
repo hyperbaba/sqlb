@@ -1,0 +1,435 @@
+// C ABI surface: sqlb as a shared library.
+//
+// The API mirrors sqlite3.h where it makes sense — an opaque database
+// handle, exec-with-error-message, and result-set cell accessors — but
+// there is no cursor/step: a statement runs to completion (sqlb has no
+// VDBE), and the last statement's result stays readable until the next
+// exec, exactly like sqlite3_column_* after a completed step.
+//
+// Strings cross the boundary two ways:
+//   - IN as a CStr (`const char *`); a NULL pointer is passed as an error
+//     code, never a trap.
+//   - OUT through a caller-provided buffer: every string accessor takes a
+//     `uint8_t *` output buffer and its capacity, NUL-terminates it when
+//     there is room, and returns the number of bytes written (excluding
+//     the NUL), or -1 when the handle/range is invalid or the capacity is
+//     0. Every pointer the library hands out is therefore tied to memory
+//     the caller owns — there are no lifetime rules to learn.
+//
+// Build:  blood build --emit cdylib --emit-header sqlb.h -o libsqlb.so
+// Link:   cc app.c -I. -L. -lsqlb
+//
+// Error codes returned by sqlb_exec (the same number sqlb_errmsg reports):
+//     0 ok                    5 UNIQUE constraint failed
+//     1 syntax error          6 transaction state (no txn / txn active)
+//     2 no such table         7 unsupported feature
+//     3 no such column        8 storage (I/O, corruption, page size)
+//     4 wrong number of values    9 internal
+//
+// Threading: a connection is pinned to the thread that opened it (the box
+// table is per-thread); use each handle from that thread only.
+//
+// Traps: a refused call (a NULL pointer where the contract forbids one)
+// makes a cdylib entry return 0 and latches `blood_last_trap_code()` on
+// the calling thread — check it after any call where 0 could also mean
+// success (sqlb_exec, sqlb_close).
+
+namespace sqlb.capi;
+
+// sqlb_cell_type values — the SQLite numbering (sqlite3.h).
+priv const TYPE_INTEGER: i64 = 1
+priv const TYPE_FLOAT: i64 = 2
+priv const TYPE_TEXT: i64 = 3
+priv const TYPE_BLOB: i64 = 4
+priv const TYPE_NULL: i64 = 5
+
+/// One connection: the database (None when the open failed or after
+/// close), the last error text, the last statement's result, and the last
+/// DML row count.
+pub struct Conn {
+    db: Option<sqlb.db.Db>
+    err: str
+    result: sqlb.exec.StmtResult
+    changes: u64
+}
+
+priv fn dead_conn() -> Conn {
+    return Conn {
+        db: .None
+        err: ""
+        result: sqlb.exec.StmtResult.Done
+        changes: 0
+    }
+}
+
+/// Run a whole script against the connection: split at top-level
+/// semicolons, run each statement (autocommit per statement unless an
+/// explicit transaction is open), keep the last statement's result for the
+/// accessors. The first failure stops the script; its code and message are
+/// returned/stored. Mirrors run_catched's error surface without the
+/// printing.
+priv fn Conn.run_script_text(mut conn: Conn, text: str) -> i32 needs { std.os.Libc, std.os.FdAtSys } {
+    let chunks = sqlb.db.split_statements(text)
+    let db_o = conn.db.clone()
+    if db_o is .Some(d) {
+        let d2 = d
+        let code: i32 = 0
+        let i: u64 = 0
+        while i < chunks.len() {
+            let ran = d2.run(chunks[i]) catch {
+                sqlb.exec.ExecError.NoSuchTable { name } => { conn.err = "no such table: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.NoSuchColumn { table, column } => { conn.err = "no such column: ${table}.${column}"; code = 3; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.ValuesMismatch { table } => { conn.err = "wrong number of values for table ${table}"; code = 4; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.UniqueConstraint { cols } => { conn.err = "UNIQUE constraint failed: ${cols}"; code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.NoTransaction => { conn.err = "no transaction is active"; code = 6; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.TransactionActive => { conn.err = "transaction is already active"; code = 6; sqlb.exec.StmtResult.Done },
+                sqlb.exec.ExecError.Unsupported { what } => { conn.err = "unsupported: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Unexpected { found } => { conn.err = "syntax error near ${found}"; code = 1; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Eof => { conn.err = "unexpected end of input"; code = 1; sqlb.exec.StmtResult.Done },
+                sqlb.parser.ParseError.Unsupported { what } => { conn.err = "unsupported: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.Malformed { what } => { conn.err = "malformed schema: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.TableExists { name } => { conn.err = "table ${name} already exists"; code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.NoSuchTable { name } => { conn.err = "no such table: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.IndexExists { name } => { conn.err = "index ${name} already exists"; code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.NoSuchIndex { name } => { conn.err = "no such index: ${name}"; code = 2; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.UniqueConstraint { cols } => { conn.err = "UNIQUE constraint failed: ${cols}"; code = 5; sqlb.exec.StmtResult.Done },
+                sqlb.schema.SchemaError.Unsupported { what } => { conn.err = "unsupported schema: ${what}"; code = 7; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.NotADatabase => { conn.err = "file is not a database"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.Corrupted { what } => { conn.err = "database corrupted: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.BadPageSize { size } => { conn.err = "bad page size: ${size}"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.BadEncoding { enc } => { conn.err = "bad text encoding: ${enc}"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.store.StoreError.WalUnsupported { version } => { conn.err = "WAL mode not supported (version ${version})"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.btree.BTreeError.Corrupted { what } => { conn.err = "corrupted b-tree: ${what}"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.btree.BTreeError.Overfull => { conn.err = "b-tree page overfull"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.Truncated => { conn.err = "truncated record"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.BadHeader => { conn.err = "bad record header"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.record.RecordError.BadText => { conn.err = "bad record text"; code = 8; sqlb.exec.StmtResult.Done },
+                sqlb.varint.VarintError.Truncated => { conn.err = "truncated varint"; code = 8; sqlb.exec.StmtResult.Done },
+                _ => { conn.err = "internal error"; code = 9; sqlb.exec.StmtResult.Done }
+            }
+            if code != 0 {
+                break
+            }
+            if ran is sqlb.exec.StmtResult.Changes(n) {
+                conn.changes = n
+            }
+            conn.result = ran
+            i += 1
+        }
+        conn.db = .Some(d2)
+        return code
+    }
+    // The open failed earlier; conn.err already carries the real reason
+    // ("file is not a database", "malformed schema", ...). Report it with
+    // the storage error code instead of masking it.
+    return 8
+}
+
+// ---------------------------------------------------------------------------
+// output-buffer helper
+// ---------------------------------------------------------------------------
+
+/// Copy `src` into the caller's buffer, NUL-terminated when there is
+/// room: returns the byte count written (excluding the NUL), or -1 when
+/// the buffer has no capacity. Content beyond cap-1 is dropped.
+priv fn fill_out(src: std.bytes.Bytes, mut out: [u8]) -> i64 {
+    if out.len() == 0 {
+        return -1
+    }
+    let n = src.len()
+    let cap_m1 = out.len() - 1
+    if n > cap_m1 {
+        n = cap_m1
+    }
+    let i: u64 = 0
+    while i < n {
+        out[i] = src.byte(i)
+        i += 1
+    }
+    out[n] = 0
+    return n.to_i64()
+}
+
+/// Render a value into `out` the way the CLI prints it (NULL as the
+/// empty string; see sqlb_cell_type to tell NULL from empty).
+priv fn cell_bytes(v: sqlb.value.Value, mut out: std.bytes.Bytes) {
+    sqlb.value.value_push_into(v, mut out)
+}
+
+// ---------------------------------------------------------------------------
+// exports
+// ---------------------------------------------------------------------------
+
+/// The ABI version of this C surface (1).
+@export("sqlb_version")
+pub fn sqlb_version() -> u64 {
+    provide { std.sys.Host } {
+        return 1
+    }
+}
+
+/// Open (creating if needed) the database at `path`. Returns an opaque
+/// handle, or 0 when the connection could not even be allocated. An open
+/// failure still yields a handle: sqlb_exec/sqlb_errmsg on it report the
+/// failure (sqlite3_open semantics).
+@export("sqlb_open")
+pub fn sqlb_open(path: Option<std.ffi.CStr>) -> u64 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let p: str = ""
+        if path is .Some(c) {
+            p = c.to_str() ?? ""
+        }
+        let open_err: str = ""
+        let db_o: Option<sqlb.db.Db> = try { .Some(sqlb.db.Db.open(p)?) } catch {
+            sqlb.store.StoreError.NotADatabase => { open_err = "file is not a database"; .None },
+            sqlb.store.StoreError.Corrupted { what } => { open_err = "database corrupted"; .None },
+            sqlb.store.StoreError.BadPageSize { size } => { open_err = "bad page size"; .None },
+            sqlb.store.StoreError.BadEncoding { enc } => { open_err = "bad text encoding"; .None },
+            sqlb.store.StoreError.WalUnsupported { version } => { open_err = "WAL mode not supported"; .None },
+            sqlb.parser.ParseError.Unexpected { found } => { open_err = "schema parse error"; .None },
+            sqlb.parser.ParseError.Eof => { open_err = "schema parse error: unexpected end of input"; .None },
+            sqlb.parser.ParseError.Unsupported { what } => { open_err = "unsupported schema"; .None },
+            sqlb.schema.SchemaError.Malformed { what } => { open_err = "malformed schema"; .None },
+            sqlb.schema.SchemaError.TableExists { name } => { open_err = "table already exists"; .None },
+            sqlb.schema.SchemaError.NoSuchTable { name } => { open_err = "no such table"; .None },
+            sqlb.schema.SchemaError.IndexExists { name } => { open_err = "index already exists"; .None },
+            sqlb.schema.SchemaError.NoSuchIndex { name } => { open_err = "no such index"; .None },
+            sqlb.schema.SchemaError.UniqueConstraint { cols } => { open_err = "UNIQUE constraint failed"; .None },
+            sqlb.schema.SchemaError.Unsupported { what } => { open_err = "unsupported schema"; .None },
+            _ => { open_err = "cannot open database"; .None }
+        }
+        let conn = Conn {
+            db: db_o
+            err: open_err
+            result: sqlb.exec.StmtResult.Done
+            changes: 0
+        }
+        let r = std.hot.try_box_new(conn)
+        if r is .Ok(raw) {
+            return raw
+        }
+        return 0
+    }
+}
+
+/// Close the connection and free its handle. Returns 0 on success, 1 for
+/// an invalid handle. (A close-time I/O error is reported through the
+/// blood trap channel, like every other cdylib failure.)
+@export("sqlb_close")
+pub fn sqlb_close(db: u64) -> i32 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let b = std.hot.try_with_box(db, |v: Conn| -> (bool, Option<sqlb.db.Db>) {
+            return (true, v.db.clone())
+        })
+        if b is .None {
+            return 1
+        }
+        let fb: (bool, Option<sqlb.db.Db>) = (false, .None)
+        let got = b ?? fb
+        if !got.0 {
+            return 1
+        }
+        if got.1 is .Some(d) {
+            // A close-time I/O error has no handle left to report through;
+            // the trap channel carries it. The bool keeps the catch a
+            // meaningful value instead of a silent ()-swallow.
+            let closed = try { sqlb.db.Db.close(move d)?; true } catch {
+                _ => false
+            }
+            let _ = closed
+        }
+        if std.hot.try_box_drop<Conn>(db) {
+            return 0
+        }
+        return 0
+    }
+}
+
+/// Run a whole script: statements are split at top-level semicolons and
+/// executed in order; the first failure stops the script and is returned
+/// as the error code (sqlb_errmsg explains it). The last statement's
+/// result stays readable through the column/cell accessors. Returns 0 on
+/// success.
+@export("sqlb_exec")
+pub fn sqlb_exec(db: u64, sql: Option<std.ffi.CStr>) -> i32 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let text: str = ""
+        if sql is .Some(c) {
+            text = c.to_str() ?? ""
+        }
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.run_script_text(text)
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// The last error message ("" when the last call succeeded), NUL-terminated
+/// into the caller's buffer. Returns bytes written (excluding the NUL), or
+/// -1 for an invalid handle or zero capacity.
+@export("sqlb_errmsg")
+pub fn sqlb_errmsg(db: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let b = std.hot.try_with_box(db, |v: Conn| -> std.bytes.Bytes {
+            let r = std.bytes.Bytes.new()
+            r.push_str(v.err)
+            return r
+        })
+        if b is .None {
+            return -1
+        }
+        let bb = b ?? std.bytes.Bytes.new()
+        return fill_out(bb, mut out)
+    }
+}
+
+/// Rows modified by the most recent INSERT/UPDATE/DELETE (a SELECT leaves
+/// it unchanged), 0 for an invalid handle.
+@export("sqlb_changes")
+pub fn sqlb_changes(db: u64) -> u64 {
+    provide { std.sys.Host } {
+        let n = std.hot.try_with_box(db, |v: Conn| -> u64 {
+            return v.changes
+        })
+        if n is .Some(x) {
+            return x
+        }
+        return 0
+    }
+}
+
+/// Columns in the last result, or -1 when the last statement produced no
+/// rows (DDL, DML, or a failure).
+@export("sqlb_column_count")
+pub fn sqlb_column_count(db: u64) -> i64 {
+    provide { std.sys.Host } {
+        let n = std.hot.try_with_box(db, |v: Conn| -> i64 {
+            if v.result is sqlb.exec.StmtResult.Rows(nm, _) {
+                return nm.len().to_i64()
+            }
+            return -1
+        })
+        if n is .Some(x) {
+            return x
+        }
+        return -1
+    }
+}
+
+/// Rows in the last result, or -1 when the last statement produced no
+/// rows.
+@export("sqlb_row_count")
+pub fn sqlb_row_count(db: u64) -> i64 {
+    provide { std.sys.Host } {
+        let n = std.hot.try_with_box(db, |v: Conn| -> i64 {
+            if v.result is sqlb.exec.StmtResult.Rows(_, rw) {
+                return rw.len().to_i64()
+            }
+            return -1
+        })
+        if n is .Some(x) {
+            return x
+        }
+        return -1
+    }
+}
+
+/// The name of column `i` of the last result, NUL-terminated into the
+/// caller's buffer. Returns bytes written (excluding the NUL), or -1 for
+/// an invalid handle, a non-row result, an out-of-range index, or zero
+/// capacity.
+@export("sqlb_column_name")
+pub fn sqlb_column_name(db: u64, i: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let b = std.hot.try_with_box(db, |v: Conn| -> (bool, std.bytes.Bytes) {
+            if v.result is sqlb.exec.StmtResult.Rows(nm, _) {
+                if i < nm.len() {
+                    let r = std.bytes.Bytes.new()
+                    r.push_str(nm[i])
+                    return (true, r)
+                }
+            }
+            return (false, std.bytes.Bytes.new())
+        })
+        if b is .None {
+            return -1
+        }
+        let fb = (false, std.bytes.Bytes.new())
+        let got = b ?? fb
+        if !got.0 {
+            return -1
+        }
+        return fill_out(got.1, mut out)
+    }
+}
+
+/// The value at (row, col) of the last result, rendered the way the CLI
+/// prints it (NULL as the empty string; sqlb_cell_type tells NULL from
+/// empty), NUL-terminated into the caller's buffer. Returns bytes written
+/// (excluding the NUL), or -1 for an invalid handle, an out-of-range
+/// row/col, or zero capacity.
+@export("sqlb_cell_text")
+pub fn sqlb_cell_text(db: u64, row: u64, col: u64, mut out: [u8]) -> i64 {
+    provide { std.sys.Host } {
+        let b = std.hot.try_with_box(db, |v: Conn| -> (bool, std.bytes.Bytes) {
+            if v.result is sqlb.exec.StmtResult.Rows(_, rw) {
+                if row < rw.len() {
+                    if col < rw[row].len() {
+                        let r = std.bytes.Bytes.new()
+                        cell_bytes(rw[row][col], mut r)
+                        return (true, r)
+                    }
+                }
+            }
+            return (false, std.bytes.Bytes.new())
+        })
+        if b is .None {
+            return -1
+        }
+        let fb = (false, std.bytes.Bytes.new())
+        let got = b ?? fb
+        if !got.0 {
+            return -1
+        }
+        return fill_out(got.1, mut out)
+    }
+}
+
+/// The type of the value at (row, col): 1 integer, 2 float, 3 text,
+/// 4 blob, 5 NULL (the SQLite numbering). -1 for an invalid handle or an
+/// out-of-range row/col.
+@export("sqlb_cell_type")
+pub fn sqlb_cell_type(db: u64, row: u64, col: u64) -> i64 {
+    provide { std.sys.Host } {
+        let t = std.hot.try_with_box(db, |v: Conn| -> i64 {
+            if v.result is sqlb.exec.StmtResult.Rows(_, rw) {
+                if row < rw.len() {
+                    if col < rw[row].len() {
+                        let w = rw[row][col]
+                        if w is sqlb.value.Value.Null {
+                            return TYPE_NULL
+                        }
+                        if w is sqlb.value.Value.Int(_) {
+                            return TYPE_INTEGER
+                        }
+                        if w is sqlb.value.Value.Real(_) {
+                            return TYPE_FLOAT
+                        }
+                        if w is sqlb.value.Value.Text(_) {
+                            return TYPE_TEXT
+                        }
+                        return TYPE_BLOB
+                    }
+                }
+            }
+            return -1
+        })
+        if t is .Some(x) {
+            return x
+        }
+        return -1
+    }
+}

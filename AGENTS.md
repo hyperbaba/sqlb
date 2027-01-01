@@ -15,5 +15,15 @@ sqlb project notes:
   — the shipped profile tracks the code it was collected from.
 - Benchmarks: `python3 bench/bench.py --runs 5 --rows 20000`; results and the
   optimization history go in bench/RESULTS.md, the showcase table in README.md.
+- C ABI surface: `src/capi.blood` (cdylib). Test it with `./scripts/test-capi.sh`
+  (builds the lib + header, runs tests/capi_test.c against CPython-written
+  fixtures). Blood FFI facts learned the hard way while building it:
+  `@export` fns take no `fails` and no non-extern `needs` (provide services in
+  the body); `std.mem.Arena`/`std.Unsafe` are services, not values; a mut-taking
+  free fn's call site MUST write `mut <arg>` (convention_mismatch otherwise;
+  method receivers pass in place without it); `try_with_box`
+  wraps the closure's return in another Option (return a tuple to avoid the
+  double wrap); `CStr` returns are frame-arena-backed and only a narrow checker
+  shape passes, so strings go OUT through caller `mut [u8]` buffers instead.
 - Machine noise is large (load swings absolute times 2-6x); trust ratios and
   best-of-N, and measure with python subprocess timing rather than shell `date`.
