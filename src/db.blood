@@ -151,6 +151,14 @@ pub fn stmt_complete(sql: str) -> bool {
 // ---------------------------------------------------------------------------
 
 priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str, binds: [sqlb.value.Value]) -> sqlb.exec.StmtResult needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, sqlb.store.StoreError, sqlb.varint.VarintError, sqlb.btree.BTreeError, sqlb.record.RecordError, sqlb.parser.ParseError, sqlb.schema.SchemaError, sqlb.exec.ExecError } {
+    // See foreign WAL commits before the statement reads anything (no-op
+    // outside WAL mode and inside a transaction — a snapshot's view is
+    // fixed; two syscalls when nothing changed).
+    sqlb.store.Store.refresh(mut db.store)?
+    // ...and pick up a foreign schema change before the statement resolves
+    // its tables: the cookie bump rides in the merged page 1, and the
+    // reload is a field compare when nothing changed.
+    sqlb.schema.reload_in_place(mut db.store, mut db.schema)?
     // Transaction control first: it never touches the schema.
     if stmt is .Begin {
         sqlb.store.Store.begin(mut db.store)
@@ -236,11 +244,10 @@ priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str, binds: [sqlb.valu
         }
         return sqlb.exec.StmtResult.Done
     }
-    // DML: the schema is only read — no per-statement copy. reload_in_place
-    // picks up a cookie bump (a foreign writer, or our own DDL above) only
-    // when one happened.
+    // DML: the schema is only read — no per-statement copy. The reload at
+    // the top of run_stmt already picked up any foreign cookie bump before
+    // the statement ran, and DML itself never changes the cookie.
     let result = sqlb.exec.execute(mut db.store, db.schema, stmt, binds)?
-    sqlb.schema.reload_in_place(mut db.store, mut db.schema)?
     if !sqlb.store.Store.in_transaction(db.store) {
         sqlb.store.Store.commit(mut db.store)?
     }

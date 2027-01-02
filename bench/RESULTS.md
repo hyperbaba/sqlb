@@ -640,6 +640,149 @@ single dominant term left on the write path.
       close-checkpoint cost cancels the fsync saving). The autocommit
       control row is unchanged (0.74x in every window, A/B included).
 
+24. **The `-shm` wal-index — concurrent readers, live commits** (the
+    concurrency menu item). sqlb now writes SQLite's shared-memory
+    sidecar on every WAL commit and reads foreign commits live, so a
+    python connection (or a second sqlb process) sees sqlb's commits
+    without reopening — and sqlb sees theirs the same way.
+      - Format derived from the 3.45.1 source, then byte-verified against
+        python's `-shm` in both directions: 48-byte header in two copies
+        (writer writes copy 1 then copy 0; readers read 0 then 1 and retry
+        on a mismatch), 32 KiB index blocks (4096 u32 pgno mapping + 8192
+        u16 hash slots), frame f in block (f+33)/4096, hash `(pgno*383)
+        & 8191` with linear probe. All values NATIVE byte order (unlike
+        the wal/db): the salts are raw byte copies of the wal's big-endian
+        fields, the frame checksums plain LE stores. Two python-verified
+        subtleties: the aCksum covers bytes 0-39 with the same
+        walChecksumBytes algorithm, and a header mid-write (copies
+        differing) is resolved by the larger iChange.
+      - **No mmap** (deliberate): the writer pwrite's blocks + header,
+        the reader keeps a materialized page map and uses the shm header
+        only as a change signal. This avoids the linear-Fd/mmap lifecycle
+        entirely and makes a stale index harmless — the wal file is the
+        truth on every read path.
+      - Writer, per commit, under the shm write lock (fcntl byte 120,
+        interoperable with python's — verified both directions): catch up
+        with foreign frames by walking the real wal (not trusting the
+        index — see below), append the frames, `fdatasync`, clean the
+        touched blocks of a crashed writer's remnants, add this commit's
+        index entries (whole-block read-modify-write), publish the header
+        (copy 1 then copy 0). `RangeExclusive` turned out to be the
+        NON-blocking form (contention fails WouldBlock — verified against
+        python's F_SETLK both ways), so the lock spins: a million bounded
+        attempts, then the commit fails busy.
+      - Reader: a per-statement refresh (autocommit only — a transaction
+        is a snapshot). The cheap exit is TWO syscalls (one stat of the
+        wal + one 96-byte read of the shm header): the wal size and the
+        shm iChange/salt are the change signals; only when something
+        changed does the reader walk the new frames (checksum chain
+        continues from the last commit). A vanished wal (a foreign
+        close-checkpoint folded it away) resets the view to the db file.
+      - Close-checkpoint now probes the shm read locks (bytes 123-127,
+        F_GETLK-style, non-disturbing): readers present → PASSIVE
+        checkpoint (fold the frames in, keep wal+shm, set nBackfill);
+        none → the old full delete. sqlb's own readers need no lock —
+        the vanished-wal path covers them.
+      - **python's trust model, measured** (the experiments that shaped
+        this): a valid-but-stale shm header (mxFrame rewound) hides
+        frames past mx from BOTH a live python reader and a fresh python
+        connection — python trusts the header, not the wal size (an
+        mxFrame==0 header does trigger full recovery). python's own
+        writers catch up via read-transaction snapshots +
+        SQLITE_BUSY_SNAPSHOT on a moved header. sqlb is immune on both
+        sides by construction: its readers walk the wal directly (a test
+        rewinds the shm header to mx=0 and the reader still sees every
+        row), and its writers walk real frames under the lock — so a
+        sqlb commit never clobbers frames a recovery would have found,
+        which the naive "fresh because my state is empty" would.
+      - Five bugs the work surfaced: (1) the index frame numbers are 1-based
+        wal positions — `old_mx - nframes + 1` underflowed on the first
+        commit and mis-numbered every later one (the wal-index entries
+        never landed; caught by a per-commit shm dump against python's
+        reader); (2) blocks cover frames [iZero+1, iZero+cap] — a commit
+        crossing a block boundary dragged the previous block's last frame
+        into the new block as index 0 (underflow trap at 1-in-4096 odds per
+        commit; every in-package test passed, the PGO WAL workload's
+        5000-commit run hit it mid-profile — there is now a direct
+        boundary-crossing test); (3) the reader's post-merge header refresh
+        clobbered a WRITER's in-transaction state (npages back below its own
+        allocations, freelist reset, staged pages overwritten from the
+        cache) — writer mode now only raises fields and keeps the
+        freelist + dirty-page cache copies; (4) the reader never opened
+        the shm fd, so its iChange signal was dead code; (5) the CLI's
+        error path returned before `Db.close`, skipping the
+        close-checkpoint on a failed statement.
+      - Results (interleaved old-vs-new A/B, `/tmp/opencode/ab_shm.py` +
+        `ab_shm_read.py`): WAL autocommit 2000 commits 1.023x (7.05s vs
+        6.89s — the 32 KiB block read-modify-write per commit is the
+        feature's cost; sqlite does the same indexing in-mmap), journal
+        mode 0.995x (the refresh is a field check outside WAL), and the
+        reader overhead on a live-wal point-select loop (server mode,
+        5000 selects) 1.420x — +1.2 µs/statement, the two-syscall floor
+        of the cheap exit; on any statement that does real work the
+        percentage amortizes away. The sqlb-vs-python WAL rows are
+        unchanged within noise (the +2.3% commit cost is below the
+        single-window band).
+      - Verification: 7 in-package shm tests (header round-trip, python's
+        wal-index validated field-for-field, index geometry, block-boundary
+        crossing, write-lock serialization across processes, read-lock
+        probe semantics), 3 store tests (live reader, two-writer merge
+        through a transaction, stale-index immunity), and a new
+        cross-process battery (tests/concurrency_battery.py, 4 lanes:
+        sqlb-writes/python-reads-live, python-writes/sqlb-reads-live, two
+        sqlb servers alternating writes, passive close under a python read
+        transaction). All crash batteries, the C API suite and the external
+        integrity/stress/cross-check batteries stay green.
+      - v1 limits, deliberately out: no auto-checkpoint (the wal grows
+        until a close or a foreign checkpoint), no read marks (a long
+        snapshot can be invalidated by a restart checkpoint — the
+        vanished-wal path covers the delete case), concurrent writers to
+        the SAME page are last-writer-wins (python would return
+        SQLITE_BUSY_SNAPSHOT and let the app retry; sqlb v1 has no busy
+        handler), and the server still serves one connection at a time.
+
+25. **The close-checkpoint race — committed frames, staged pages** (a
+    correctness fix the two-writer lane of the concurrency battery forced;
+    it failed ~25% of trials on the PGO build and 0% after).
+      - The bug: a close-checkpoint's `exists(shm)`/`exists(wal)` prologue
+        can run before another connection's FIRST commit creates the
+        wal+shm, and its `Fs.remove` after — so the checkpoint folds
+        nothing and unlinks a wal it never saw. The frames are gone: the
+        writer's next refresh finds the wal vanished, resets to the db
+        file (which never got them), and rebuilds on top — the first
+        commit's row is lost from every view (lane3: ids started at 2).
+      - The fix: the shm is the lock file, so the checkpoint creates it if
+        missing BEFORE the lock check — lock → refresh → fold → unlink is
+        now atomic against `wal_commit` (which holds the same lock from
+        catch-up to publish). The full-delete branch removes the shm
+        again, so a session that never writes leaves no `-shm` behind.
+      - Same root, other side: the wal-vanished reset did `cache.clear()`
+        + a wholesale db-file reload — destroying the connection's STAGED
+        pages (uncommitted edits) and its allocator state. A writer caught
+        mid-transaction by a foreign unlink lost its staged work (or,
+        worse, committed zero pages over it). The reset now keeps the
+        dirty pages' cache entries and — because its freelist pops and
+        allocations are ahead of the db file — its npages/freelist (the
+        foreign allocator changes since the last refresh are lost: v1's
+        last-writer-wins semantics). The commit's cache-miss fallback now
+        reads the committed page instead of zero-filling, so a reset can
+        never silently write holes.
+      - Diagnosis notes: `sqlb serve` validates the db with an
+        open+close up front — that close is a FULL close-checkpoint before
+        any client connects, and it (plus the readiness-probe connection,
+        whose processing the kernel backlog delays) is the "stray"
+        deleter in the two-writer race. Per-process stderr interleaving
+        (buffered eprintln vs raw write(2) traces) made the logs lie about
+        ordering; the fix was found by reasoning from `wdel=true` +
+        `pages=0` + no intervening refresh, then confirmed with a
+        40-trial reproducer that failed ~25% before and 0% after.
+      - Verification: the reproducer (25%-fail before, 0/40 after), a new
+        store test (a 100-row staged transaction survives a foreign
+        full-checkpoint unlink — fails when the keep-dirty logic is
+        disabled, passes with it), and a 5th battery lane (staged
+        transaction vs foreign full checkpoint, cross-process — fails 3
+        checks on the disabled build). The battery now runs 5 lanes.
+
 ## Fairness notes
 
 - The SQLite side of insert-autocommit/scan/lookup pays CPython FFI per

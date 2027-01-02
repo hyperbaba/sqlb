@@ -1,0 +1,404 @@
+namespace sqlb.shm
+
+// The -shm file: SQLite's wal-index, the shared-memory sidecar of WAL mode.
+//
+// Layout (wal.c, verified against the 3.45.1 source; every multi-byte value
+// is NATIVE byte order — little-endian here, unlike the wal/db formats):
+//
+//      +-----------------------------+
+//   0: | WalIndexHdr copy 0          |  iVersion, unused, iChange, isInit,
+//      |                            |  bigEndCksum, szPage, mxFrame, nPage,
+//   40: | aCksum (over bytes 0-39)  |  aFrameCksum, aSalt
+//      +-----------------------------+
+//   48: | WalIndexHdr copy 1          |  writers write copy 1 THEN copy 0;
+//      |                            |  readers read 0 then 1, mismatch =
+//   88: | aCksum                     |  dirty read -> retry
+//      +-----------------------------+
+//   96: | nBackfill                  |  checkpoint bookkeeping
+//  100: | aReadMark[5]               |  reader positions (0xffffffff unused)
+//  120: | aLock[8]                   |  fcntl byte locks: write, ckpt,
+//      |                            |  recover, read0-4 (never read as data)
+//  128: | nBackfillAttempted         |
+//  132: | unused                     |
+//      +-----------------------------+
+//  136: | block 0 page mapping       |  4062 u32 pgno per frame slot
+//16384: | block 0 hash table         |  8192 u16 slots (0 = empty, else the
+//      |                            |  1-based mapping index)
+//32768: | block 1 ...                |  each block: 4096 u32 mapping +
+//      |                            |  8192 u16 hash = 32768 bytes
+//
+// Frame f (1-based) lives in block (f + 33) / 4096; block 0 covers frames
+// 1-4062, block b>=1 starts at frame 4062 + (b-1)*4096 + 1. A page's frame
+// is found by hashing (pgno * 383) & 8191 and probing linearly; a slot's
+// value is the 1-based index of the frame within its block.
+//
+// The index is TRANSIENT: a crash leaves it stale, and readers must be able
+// to rebuild it from the -wal (which is what sqlb's reader does — it keeps
+// its own materialized map and uses the shm header only as a change hint).
+// Writers extend the file by pwrite only (never truncate: a python reader
+// may hold a live mmap, and truncating under it would SIGBUS).
+
+/// The WAL/shm checksum: `s0 += w + s1; s1 += w + s0` per 8-byte word,
+/// little-endian loads, carried in a packed (s0 << 32 | s1) u64. The same
+/// algorithm the -wal frame chain uses (sqlite's walChecksumBytes).
+pub fn cksum(data: [u8], off: u64, len: u64, seed: u64) -> u64 {
+    let s0 = (seed >> 32) & 0xffffffff
+    let s1 = seed & 0xffffffff
+    let i: u64 = 0
+    while i + 8 <= len {
+        let b = off + i
+        let w0 = data[b].to_u64() | (data[b + 1].to_u64() << 8) |
+            (data[b + 2].to_u64() << 16) | (data[b + 3].to_u64() << 24)
+        let w1 = data[b + 4].to_u64() | (data[b + 5].to_u64() << 8) |
+            (data[b + 6].to_u64() << 16) | (data[b + 7].to_u64() << 24)
+        s0 = (s0 + w0 + s1) & 0xffffffff
+        s1 = (s1 + w1 + s0) & 0xffffffff
+        i += 8
+    }
+    return (s0 << 32) | s1
+}
+
+const HDR_SIZE: u64 = 48
+const BLOCK_SIZE: u64 = 32768
+const MAP_ONE: u64 = 4062
+const MAP_NPAGE: u64 = 4096
+const NSLOT: u64 = 8192
+const HASH_1: u64 = 383
+const SHM_VERSION: u64 = 3007000
+const LOCK_WRITE: u64 = 120
+const LOCK_READ0: u64 = 123
+const EIO: i32 = 5
+
+priv fn le4(d: [u8], off: u64) -> u64 {
+    d[off].to_u64() | (d[off + 1].to_u64() << 8) |
+        (d[off + 2].to_u64() << 16) | (d[off + 3].to_u64() << 24)
+}
+
+priv fn le2(d: [u8], off: u64) -> u64 {
+    d[off].to_u64() | (d[off + 1].to_u64() << 8)
+}
+
+/// sqlite raw-copies the wal header's salt bytes into the shm's native u32
+/// fields, so a shm salt read natively is the wal salt (big-endian value)
+/// byte-swapped. The frame checksums are plain native stores of the same
+/// values; only the salts need this.
+priv fn bswap32(v: u64) -> u64 {
+    return ((v & 0xff) << 24) | ((v & 0xff00) << 8) | ((v >> 8) & 0xff00) | ((v >> 24) & 0xff)
+}
+
+priv fn put4le(mut d: Vec<u8>, off: u64, v: u64) {
+    d[off] = (v & 0xff).to_u8()
+    d[off + 1] = ((v >> 8) & 0xff).to_u8()
+    d[off + 2] = ((v >> 16) & 0xff).to_u8()
+    d[off + 3] = ((v >> 24) & 0xff).to_u8()
+}
+
+priv fn put2le(mut d: Vec<u8>, off: u64, v: u64) {
+    d[off] = (v & 0xff).to_u8()
+    d[off + 1] = ((v >> 8) & 0xff).to_u8()
+}
+
+/// The block a 1-based frame lives in (wal.c's walFramePage).
+pub fn frame_page(frame: u64) -> u64 {
+    return (frame + 33) / MAP_NPAGE
+}
+
+/// The 0-based frame offset of a block's first mapping entry (sqlite's
+/// WalHashLoc.iZero): block 0 starts at frame 1, block b>=1 at
+/// 4062 + (b-1)*4096 + 1.
+pub fn frame_zero(page: u64) -> u64 {
+    if page == 0 {
+        return 0
+    }
+    return MAP_ONE + (page - 1) * MAP_NPAGE
+}
+
+/// The wal-index header state, as a reader (or an adopting writer) needs
+/// it. `ok` is false when no copy validates; when both do, the copy with
+/// the larger iChange wins (a writer mid-update leaves them differing).
+@derive(Copy)
+pub struct ShmState {
+    pub ok: bool
+    pub mx: u64
+    pub npages: u64
+    pub salt0: u64
+    pub salt1: u64
+    pub change: u64
+}
+
+priv fn bad_state() -> ShmState {
+    return ShmState { ok: false, mx: 0, npages: 0, salt0: 0, salt1: 0, change: 0 }
+}
+
+/// Validate one header copy at `base` (0 or 48) into `out`; false when the
+/// copy is not a valid initialized header.
+priv fn try_copy(buf: [u8], base: u64, mut out: ShmState) -> bool {
+    if le4(buf, base) != SHM_VERSION {
+        return false
+    }
+    if buf[base + 12] != 1 {
+        return false // isInit
+    }
+    let ck = cksum(buf, base, 40, 0)
+    if (ck >> 32) != le4(buf, base + 40) || (ck & 0xffffffff) != le4(buf, base + 44) {
+        return false
+    }
+    out.ok = true
+    out.change = le4(buf, base + 8)
+    out.mx = le4(buf, base + 16)
+    out.npages = le4(buf, base + 20)
+    out.salt0 = bswap32(le4(buf, base + 32))
+    out.salt1 = bswap32(le4(buf, base + 36))
+    return true
+}
+
+/// Read the shm header state (both copies). A missing or garbage file is
+/// just `ok: false` — the wal file is the truth either way. A negative fd
+/// (no shm opened yet) reads as absent.
+pub fn read_state(raw: i32) -> ShmState needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    if raw < 0 {
+        return bad_state()
+    }
+    let buf: Vec<u8> = Vec.filled(96, 0)
+    let n = std.os.FdAtSys.pread(raw, mut buf, 0)?
+    if n.to_u64() < 96 {
+        return bad_state()
+    }
+    let a: ShmState = bad_state()
+    let b: ShmState = bad_state()
+    let oka = try_copy(buf.view_of(), 0, mut a)
+    let okb = try_copy(buf.view_of(), HDR_SIZE, mut b)
+    if !oka && !okb {
+        return bad_state()
+    }
+    if !oka {
+        return b
+    }
+    if !okb {
+        return a
+    }
+    if b.change > a.change {
+        return b
+    }
+    return a
+}
+
+/// Commit the header: copy 1 first, then copy 0 (readers read 0 then 1 and
+/// retry on a mismatch — the same dirty-read protocol sqlite uses).
+pub fn write_hdr(raw: i32, change: u64, szPage: u64, mx: u64, npages: u64, fck: u64, salt0: u64, salt1: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    let enc = if szPage == 65536 { 1 } else { szPage }
+    let h: Vec<u8> = Vec.filled(48, 0)
+    put4le(mut h, 0, SHM_VERSION)
+    put4le(mut h, 8, change)
+    h[12] = 1 // isInit
+    h[13] = 0 // bigEndCksum
+    put2le(mut h, 14, enc)
+    put4le(mut h, 16, mx)
+    put4le(mut h, 20, npages)
+    put4le(mut h, 24, fck >> 32)
+    put4le(mut h, 28, fck & 0xffffffff)
+    put4le(mut h, 32, bswap32(salt0))
+    put4le(mut h, 36, bswap32(salt1))
+    let hc = cksum(h.view_of(), 0, 40, 0)
+    put4le(mut h, 40, hc >> 32)
+    put4le(mut h, 44, hc & 0xffffffff)
+    let n1 = std.os.FdAtSys.pwrite(raw, h.view_of(), HDR_SIZE.to_i64())?
+    if n1.to_u64() != 48 {
+        fail std.os.Errno { code: EIO }
+    }
+    let n0 = std.os.FdAtSys.pwrite(raw, h.view_of(), 0)?
+    if n0.to_u64() != 48 {
+        fail std.os.Errno { code: EIO }
+    }
+    return
+}
+
+/// Invalidate the whole header (a fresh wal is starting): zero bytes 0-135
+/// so every copy reads isInit=0 and readers rebuild from the wal. Never
+/// truncates — a python reader may hold a live mmap of the file.
+pub fn reset_index(raw: i32) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    let z: Vec<u8> = Vec.filled(136, 0)
+    let n = std.os.FdAtSys.pwrite(raw, z.view_of(), 0)?
+    if n.to_u64() != 136 {
+        fail std.os.Errno { code: EIO }
+    }
+    return
+}
+
+/// Checkpoint bookkeeping: everything up to `mx` is backfilled into the db
+/// file (nBackfill and nBackfillAttempted both move to mx — a
+/// close-checkpoint holds the checkpoint lock, the only party allowed to
+/// advance nBackfill).
+pub fn set_backfill(raw: i32, mx: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    let b: Vec<u8> = Vec.filled(4, 0)
+    put4le(mut b, 0, mx)
+    let n1 = std.os.FdAtSys.pwrite(raw, b.view_of(), 96)?
+    let n2 = std.os.FdAtSys.pwrite(raw, b.view_of(), 128)?
+    if n1.to_u64() != 4 || n2.to_u64() != 4 {
+        fail std.os.Errno { code: EIO }
+    }
+    return
+}
+
+/// Append the index entries for the consecutive frames frame0..frame0+n-1
+/// (the pgno of each frame, in order), cleaning up the remnants of a
+/// crashed writer first — sqlite's walIndexAppend + walCleanupHash. Each
+/// touched block is read, patched and written back as a whole (pwrite past
+/// EOF extends with zeros, so no explicit ftruncate — and no SIGBUS risk
+/// for a reader holding an mmap).
+pub fn append_frames(raw: i32, frame0: u64, pgnos: [u64], mx_before: u64) needs { std.os.Libc, std.os.FdAtSys } fails { std.os.Errno } {
+    let n = pgnos.len()
+    if n == 0 {
+        return
+    }
+    let last = frame0 + n - 1
+    let page = frame_page(frame0)
+    let last_page = frame_page(last)
+    let p = page
+    while p <= last_page {
+        let z = frame_zero(p)
+        // The frame range inside this block: blocks cover [z+1, z+cap]
+        // (iZero is the frame BEFORE the block's first). A commit crossing
+        // a block boundary must not drag the previous block's last frame
+        // (frame z) into this one — lo starts at z+1, never at z.
+        let lo = if frame0 > z + 1 { frame0 } else { z + 1 }
+        let hi_end = z + if p == 0 { MAP_ONE } else { MAP_NPAGE } + 1 // exclusive frame bound
+        let hi = if last < hi_end - 1 { last } else { hi_end - 1 }
+        if lo <= hi {
+            let block_off = BLOCK_SIZE * p
+            let first_idx = lo - z // 1-based within the block
+            let buf: Vec<u8> = Vec.filled(BLOCK_SIZE, 0)
+            if first_idx != 1 {
+                // Keep the block's existing entries; a short read just
+                // means the tail is already zero.
+                let rd = std.os.FdAtSys.pread(raw, mut buf, block_off.to_i64())?
+                let _ = rd
+            }
+            let map_off = if p == 0 { 136 } else { 0 }
+            let hash_off = BLOCK_SIZE - 16384
+            // Remnants of a crashed writer: entries beyond mx_before in
+            // this block are garbage — zero them (hash slots and mapping).
+            if first_idx != 1 {
+                let ilimit = if mx_before > z { mx_before - z } else { 0 }
+                let s: u64 = 0
+                while s < NSLOT {
+                    if le2(buf.view_of(), hash_off + s * 2) > ilimit {
+                        put2le(mut buf, hash_off + s * 2, 0)
+                    }
+                    s += 1
+                }
+                let j: u64 = 0
+                let mcap = if p == 0 { MAP_ONE } else { MAP_NPAGE }
+                while j < mcap {
+                    if j + 1 > ilimit {
+                        put4le(mut buf, map_off + j * 4, 0)
+                    }
+                    j += 1
+                }
+            }
+            let f = lo
+            while f <= hi {
+                let idx = f - z
+                let pgno = pgnos[f - frame0]
+                put4le(mut buf, map_off + (idx - 1) * 4, pgno)
+                let h = (pgno * HASH_1) & (NSLOT - 1)
+                let hk = h
+                while le2(buf.view_of(), hash_off + hk * 2) != 0 {
+                    hk = (hk + 1) & (NSLOT - 1)
+                }
+                put2le(mut buf, hash_off + hk * 2, idx)
+                f += 1
+            }
+            let wn = std.os.FdAtSys.pwrite(raw, buf.view_of(), block_off.to_i64())?
+            if wn.to_u64() != BLOCK_SIZE {
+                fail std.os.Errno { code: EIO }
+            }
+        }
+        p += 1
+    }
+    return
+}
+
+/// Hold the shm write lock (byte 120) — fcntl byte-range, interoperable
+/// with sqlite's. RangeExclusive is the non-blocking form (contention
+/// fails WouldBlock, verified against python's F_SETLK both ways), so this
+/// spins: the holder is always inside a commit (bounded work), and a dead
+/// holder's lock dies with it. Lock attempts are syscalls, so the spin is
+/// cheap; a million of them (~a second) then the commit fails busy.
+const LOCK_RETRIES: u64 = 1000000
+
+pub fn lock_write(raw: i32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    while tries < LOCK_RETRIES {
+        let fd = std.os.from_raw(raw)
+        // Every failure retries (contention is WouldBlock; a transient or
+        // persistent oddity just burns the bounded budget), and `fd` is
+        // consumed exactly once, after the try — the catch arm never moves
+        // it, so the linear flow stays single-path.
+        let busy = try { std.sys.Fs.lock(fd, .RangeExclusive { start: LOCK_WRITE, len: 1 })?; false } catch {
+            _ => true
+        }
+        let raw2 = std.os.into_raw(move fd)
+        let _ = raw2
+        if !busy {
+            return
+        }
+        tries = tries + 1
+    }
+    fail std.sys.IoError { kind: std.sys.IoKind.WouldBlock, path: "" }
+}
+
+pub fn unlock_write(raw: i32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let ok = try { std.sys.Fs.lock(fd, .RangeUnlock { start: LOCK_WRITE, len: 1 })?; true } catch {
+        e => {
+            let raw2 = std.os.into_raw(move fd)
+            let _ = raw2
+            fail e
+        }
+    }
+    let raw2 = std.os.into_raw(move fd)
+    let _ = raw2
+    let _ = ok
+    return
+}
+
+/// Probe one aLock byte: true when another process holds a SHARED (read)
+/// lock there. The test-exclusive probe fails (WouldBlock) against a
+/// foreign shared lock; when the byte is free the probe is undone — under
+/// an F_GETLK binding the unlock is a no-op, under an acquiring binding it
+/// releases what the probe took, so the probe never disturbs the field.
+pub fn probe_read(raw: i32, b: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let held = try { std.sys.Fs.lock(fd, .RangeTestExclusive { start: b, len: 1 })?; false } catch {
+        _ => true
+    }
+    if !held {
+        let fd2 = std.os.from_raw(raw)
+        let un = try { std.sys.Fs.lock(fd2, .RangeUnlock { start: b, len:1 })?; true } catch {
+            _ => false
+        }
+        let _ = un
+        let raw3 = std.os.into_raw(move fd2)
+        let _ = raw3
+    }
+    let raw2 = std.os.into_raw(move fd)
+    let _ = raw2
+    return held
+}
+
+/// True when some connection holds a shm read lock (bytes 123-127): a
+/// close-checkpoint must keep the wal alive for those readers.
+pub fn readers_active(raw: i32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if raw < 0 {
+        return false
+    }
+    let k: u64 = 0
+    while k < 5 {
+        if probe_read(raw, LOCK_READ0 + k) {
+            return true
+        }
+        k += 1
+    }
+    return false
+}

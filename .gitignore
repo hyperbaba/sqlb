@@ -12,3 +12,4 @@
 /bench/capi-work/
 /bench/srv-work/
 /scripts/pgo-work/
+__pycache__/

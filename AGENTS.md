@@ -5,7 +5,11 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 sqlb project notes:
 
 - Gate before committing: `blood check`, `blood lint` (0 findings), `blood test` (all
-  tests), `blood build --release`. External correctness batteries live in
+  tests), `blood build --release`. `./scripts/test-capi.sh` (C ABI),
+  `./scripts/test-crash.sh` (kill -9 batteries, both directions), and
+  `./scripts/test-concurrency.sh` (cross-process shm/concurrent-reader
+  lanes — in-process fcntl locks never conflict, so only separate processes
+  prove the lock lanes). External correctness batteries live in
   `/tmp/opencode/` (integrity_battery.py, stress_battery.py, ixprobe.py, xfinal.py —
   they compare sqlb-written files against CPython sqlite3 in both directions).
 - `./scripts/pgo.sh [runs]` is the profile-guided build (instrument → collect →
@@ -83,6 +87,53 @@ sqlb project notes:
   quirk above it). (4) The frame checksum is a per-BYTE loop in Blood
   (~1 ms/commit of the autocommit WAL path) — a u64-word version is an
   open optimization if WAL autocommit ever matters.
+- shm / wal-index lessons (src/shm.blood + the store integration):
+  (1) fcntl range locks via `std.sys.Fs.lock` are PER-PROCESS: two fds in
+  one process never conflict, so lock serialization can only be proven
+  across processes (tests/concurrency_battery.py + the cross-process shm
+  tests). `RangeExclusive` is the NON-blocking form — contention fails
+  `IoKind.WouldBlock` (verified against python's F_SETLK both ways), so
+  the writer's lock spins (bounded, then fails busy). `RangeTestExclusive`
+  is a non-disturbing probe (F_GETLK-style); after a free probe, unlock
+  the byte anyway so an acquiring binding can't leave a lock behind.
+  (2) Index frame numbers are 1-based wal POSITIONS: the first frame after
+  `old_mx` is `old_mx + 1` (an `old_mx - nframes + 1` underflows on the
+  first commit and mis-numbers every later one). Blocks cover frames
+  `[iZero+1, iZero+cap]` — iZero is the frame BEFORE the block's first —
+  so a commit crossing a block boundary must start `lo` at `z+1`, never
+  `z`, or it drags the previous block's last frame in as index 0 and
+  underflows (1-in-4096 odds per commit: every small test passed, the PGO
+  5000-commit workload hit it — there is a direct boundary test now).
+  (3) The wal file is the truth, the `-shm` header is only a change signal
+  (iChange/salt): python TRUSTS a valid-but-stale header and hides frames
+  past mxFrame from both live and fresh readers (mxFrame==0 forces
+  recovery); sqlb's readers walk the wal directly, so a stale index can
+  never hide a frame from them — keep it that way. A reader's per-statement
+  refresh costs two syscalls (wal stat + 96-byte shm header read) when
+  nothing changed; only a real change triggers a wal walk.
+  (4) Post-merge state application must know reader vs writer: a pure
+  reader replaces header state wholesale from the merged page 1, but a
+  WRITER with staged pages must only RAISE fields (npages etc. — its own
+  allocations are ahead of the committed header), keep its freelist, and
+  NOT overwrite cache copies of dirty pages (their frames are not in the
+  wal yet; the coming commit is the later word).
+  (5) The CLI's error path must still run `Db.close` — the close-checkpoint
+  is the file's last word, and a failed statement must not leave the wal
+  uncheckpointed.
+  (6) A close-checkpoint's unlink must be atomic against a committer that is
+  CREATING a brand-new wal+shm: an exists-check that runs before a foreign
+  first commit and an unlink that runs after it eats the new wal unfolded
+  (the two-writer lane3 loss — the frames were in the wal, folded by nobody,
+  and gone). The shm is the lock file, so the checkpoint creates it if
+  missing BEFORE the lock check; the full-delete branch removes it again, so
+  a never-writing session leaves no -shm behind. Same lesson from the other
+  side: the wal-vanished reset must keep the connection's STAGED pages and
+  its allocator state (npages/freelist are ahead of the db file — their
+  pops/allocations are not committed yet), or the next commit writes stale
+  or zero pages over work already done (lane5 / the staged-transaction test).
+  Also: `sqlb serve` validates the db with an open+close up front — that
+  close is a FULL close-checkpoint before any client connects, so a fresh
+  server can itself be the foreign checkpoint in a two-writer race.
 - Machine noise is large (load swings absolute times 2-6x); trust ratios and
   best-of-N, and measure with python subprocess timing rather than shell `date`.
 - Server mode (`sqlb serve`, src/server.blood): `std.sys.Net` is the socket

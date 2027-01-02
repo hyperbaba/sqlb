@@ -12,7 +12,8 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/util.c` (`sqlite3PutVarint`, `sqlite3GetVarint`) | `src/varint.blood` | 1–9 byte varints; the 9-byte form for values ≥ 2^56 where the last byte carries 8 bits |
 | `src/vdbe.c` (OP_MakeRecord), `src/vdbemem.c` | `src/record.blood` | Record codec. **Modern serial types** (3.45+): `2N+12` = N-byte BLOB, `2N+13` = N-byte TEXT (not the historic `13+N`); 0=NULL, 1–6 = 1–8-byte BE two's-complement ints, 7 = BE f64, 8/9 = ints 0/1, 10 = nochange-NULL |
 | `src/btreeInt.h` (page layout), `src/btree.c` (`fillInCell`, `btreeParseCell*`) | `src/btree.blood` (page helpers) | File header (100 B, page 1), page headers, cell pointer arrays |
-| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit runs SQLite's delete-mode journal sequence — journal (originals, `fdatasync`) → dirty pages + header (`fdatasync`) → unlink; hot journals replay on open (cross-compatible with CPython sqlite3, both directions). WAL mode (`PRAGMA journal_mode=WAL`): commits append SQLite-format frames to `<db>-wal` (cumulative checksum chain, one `fdatasync` per commit), page reads consult the in-memory wal index first, and close runs the checkpoint (frames → db file, wal+shm removed) so the file is self-contained — cross-compatible with CPython sqlite3 in both directions, crash-recovery included |
+| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit runs SQLite's delete-mode journal sequence — journal (originals, `fdatasync`) → dirty pages + header (`fdatasync`) → unlink; hot journals replay on open (cross-compatible with CPython sqlite3, both directions). WAL mode (`PRAGMA journal_mode=WAL`): commits append SQLite-format frames to `<db>-wal` (cumulative checksum chain, one `fdatasync` per commit) and the `-shm` wal-index (see next row), page reads consult the in-memory wal index first, and close runs the checkpoint — passive (wal+shm kept, `nBackfill` set) when a foreign reader holds a shm read lock, full (frames → db file, wal+shm removed; the sidecar is created if missing before the write lock is taken, so the unlink is atomic against a committer creating a brand-new wal) otherwise. A per-statement refresh (autocommit only) walks foreign commits into view live: the wal file is the truth, the shm header only a change signal, so a stale index can never hide frames |
+| `src/wal.c` (`walIndex*`, `walChecksumBytes`, the shm layout) | `src/shm.blood` | The `-shm` wal-index: 48-byte header in two copies (write copy 1 then copy 0; native byte order; the salts are raw copies of the wal's big-endian fields), 32 KiB blocks (4096-entry pgno mapping + 8192-slot hash, `(pgno*383) & 8191` linear probe), frame f in block `(f+33)/4096` covering `[iZero+1, iZero+cap]`. No mmap — pwrite/pread only, so a stale index is harmless and no mmap lifecycle exists. Writers hold the fcntl write lock (byte 120, interoperable with python's — `RangeExclusive` is the non-blocking form, so the lock spins), catch up with foreign frames by walking the real wal, clean a crashed writer's index remnants, and publish under the lock; readers probe the read locks (bytes 123-127) at close to choose passive vs full checkpoint |
 | `src/btree.c` (`balance`, `sqlite3BtreeInsert`, `btreeMoveto`) | `src/btree.blood` | Table (intkey) btrees: leaf cells `[payloadSizeVarint][rowidVarint][record]`; interior cells `[4B child][varint key]` where key = **bound on the max rowid of the subtree**; descent = first cell with `key >= target`, else rightmost pointer. Index btrees and the index invariants X1–X5: see "B-tree design" and "Index b-trees" below. |
 | `src/build.c` (schema), `sqlite_master` | `src/schema.blood` | `sqlite_master(type,name,tbl_name,rootpage,sql)`, rowid 1..n; schema cookie at file-header offset 40 |
 | `src/vdbe.c` (`applyAffinity`), `src/build.c` (`sqlite3AffinityType`) | `src/value.blood` | Affinity from declared type (INT→INTEGER; CHAR/CLOB/TEXT→TEXT; REAL/FLOA/DOUB→REAL; BLOB or none→BLOB/no-affinity; else NUMERIC); INTEGER/REAL/NUMERIC convert lossless real→int and numeric-looking text; TEXT affinity stringifies numbers |
@@ -303,19 +304,27 @@ above and are the natural next steps.
   navigation/verification and store header accessors are tested library
   surface for the next grammar steps) and `silent_catch` (the CLI's
   catch-all arms report a generic message and continue, by design).
-- WAL mode v1: the on-disk format is SQLite's (frame layout, cumulative
-  checksum chain, recovery semantics — verified byte-for-byte against
-  CPython sqlite3 in both directions, including `kill -9` crashes), but
-  the runtime is single-writer: no `-shm` file is written (a python
-  reader rebuilds the wal index from `-wal` when it is absent), there is
-  one connection at a time, no auto-checkpoint (the wal grows for the
-  life of a session; `sqlb serve` connections checkpoint on close), and
-  the checkpoint runs only at close / `journal_mode=DELETE`. Reads are
-  served from the in-memory wal index, so a long write session holds one
-  Vec per committed page — the same bound as SQLite's own index.
-  `PRAGMA journal_mode` also applies immediately inside an explicit
-  transaction (python refuses: "cannot change into wal mode from within
-  a transaction"); the mode switch's page-1 write is not rolled back.
+- WAL mode v1: the on-disk formats are SQLite's (frame layout, cumulative
+  checksum chain, recovery semantics, the `-shm` wal-index — all verified
+  byte-for-byte against CPython sqlite3 in both directions, including
+  `kill -9` crashes), and commits are visible live to other processes
+  (python reads sqlb's `-shm`; sqlb's per-statement refresh reads python's
+  wal). Remaining v1 limits: one connection at a time per process
+  (`sqlb serve` accepts one at a time), no auto-checkpoint (the wal grows
+  for the life of a session; `sqlb serve` connections checkpoint on
+  close), the checkpoint runs only at close / `journal_mode=DELETE`, and
+  there are no read marks — a restart checkpoint under a long snapshot is
+  covered only by the vanished-wal reset. Concurrent writers are
+  serialized on the shm write lock, but two writers touching the SAME page
+  are last-writer-wins (python would return SQLITE_BUSY_SNAPSHOT and let
+  the application retry; sqlb v1 has no busy handler). Reads are served
+  from the in-memory wal index, so a long write session holds one Vec per
+  committed page — the same bound as SQLite's own index. The reader's
+  per-statement refresh costs two syscalls (one wal stat + one shm header
+  read) when nothing changed. `PRAGMA journal_mode` also applies
+  immediately inside an explicit transaction (python refuses: "cannot
+  change into wal mode from within a transaction"); the mode switch's
+  page-1 write is not rolled back.
 
 ## Cross-tool verification
 
@@ -337,11 +346,18 @@ directions against CPython's `sqlite3` (3.45.1):
 - WAL mode, both directions: python's hot `-wal` (with its `-shm`) is
   recovered by sqlb — committed transactions visible, the in-flight one
   invisible — and sqlb appends its own commits onto the same wal file
-  (salts and the checksum chain continue); sqlb's `-wal` is recovered by
-  python (no `-shm` present: python rebuilds the index). `kill -9`
+  (salts and the checksum chain continue); sqlb's `-wal` and `-shm` are
+  read by python live (its reader trusts the wal-index header, so sqlb's
+  published header is what python sees) and on recovery. `kill -9`
   batteries crash each engine mid-WAL in both directions; the other side
   always recovers to `integrity_check` ok with per-transaction-atomic row
-  counts.
+  counts. Cross-process concurrency (`tests/concurrency_battery.py`):
+  sqlb's server commits are seen by a live python connection row by row;
+  python's commits are seen by a live sqlb server connection; two sqlb
+  servers alternate writes on one db (the fcntl write lock is the only
+  thing an in-process test cannot prove); and a sqlb CLI run closes with
+  a PASSIVE checkpoint while python holds a read transaction (wal+shm
+  survive, the db file gains the pages, python's snapshot stays valid).
 
 ## C API (embedding)
 

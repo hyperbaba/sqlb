@@ -1,0 +1,291 @@
+namespace sqlb.shm.test
+
+// shm (wal-index) tests: the header round-trips through the module, and a
+// python-written wal-index validates field-for-field (the interop proof at
+// the byte level). Lock contention across processes is covered end-to-end
+// by the store-level tests (fcntl record locks do not conflict within one
+// process, so a same-process test would prove nothing).
+
+test "shm header round-trip and reset" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "t.shm")
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let raw = std.os.into_raw(move fd)
+        let st0 = sqlb.shm.read_state(raw)?
+        assert st0.ok == false
+        sqlb.shm.write_hdr(raw, 7, 4096, 42, 9, 0x1122334455667788, 0xAAAABBBB, 0xCCCCDDDD)?
+        let st = sqlb.shm.read_state(raw)?
+        assert st.ok == true
+        assert st.change == 7
+        assert st.mx == 42
+        assert st.npages == 9
+        assert st.salt0 == 0xAAAABBBB
+        assert st.salt1 == 0xCCCCDDDD
+        // A fresh wal invalidates the whole header.
+        sqlb.shm.reset_index(raw)?
+        let st2 = sqlb.shm.read_state(raw)?
+        assert st2.ok == false
+        // And a fresh header validates again.
+        sqlb.shm.write_hdr(raw, 8, 4096, 1, 1, 0, 11, 22)?
+        let st3 = sqlb.shm.read_state(raw)?
+        assert st3.ok == true
+        assert st3.mx == 1
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+
+test "shm state reads a python-written wal-index" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "py.shm.db")
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, """
+import sqlite3, sys, os
+c = sqlite3.connect(sys.argv[1])
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT)")
+for i in range(1, 51):
+    c.execute("INSERT INTO t VALUES (?, ?)", (i, "v%d" % i))
+c.commit()
+os._exit(0)  # keep -wal and -shm alive for the reader side
+""")
+        std.sys.arg(mut cmd, path)
+        let out = std.sys.Process.run(cmd)?
+        let _ = out
+        // The shm python left behind must validate, and its state must
+        // agree with the wal header it was built from.
+        let fd = std.sys.Fs.open("${path}-shm", .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        let st = sqlb.shm.read_state(raw)?
+        assert st.ok == true
+        assert st.mx > 0
+        assert st.npages == 2
+        let wraw = std.sys.Fs.read("${path}-wal")?
+        let wb = wraw.view_of()
+        // The wal header is big-endian; the shm is little-endian.
+        let wsalt0 = (wb[16].to_u64() << 24) | (wb[17].to_u64() << 16) |
+            (wb[18].to_u64() << 8) | wb[19].to_u64()
+        let wsalt1 = (wb[20].to_u64() << 24) | (wb[21].to_u64() << 16) |
+            (wb[22].to_u64() << 8) | wb[23].to_u64()
+        assert st.salt0 == wsalt0
+        assert st.salt1 == wsalt1
+        // A checkpoint advances nBackfill without breaking the header.
+        sqlb.shm.set_backfill(raw, st.mx)?
+        let st2 = sqlb.shm.read_state(raw)?
+        assert st2.ok == true
+        assert st2.mx == st.mx
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+
+test "append_frames builds a readable index geometry" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        // Block geometry first: the addressing python's reader uses.
+        assert sqlb.shm.frame_page(1) == 0
+        assert sqlb.shm.frame_page(4062) == 0
+        assert sqlb.shm.frame_page(4063) == 1
+        assert sqlb.shm.frame_zero(0) == 0
+        assert sqlb.shm.frame_zero(1) == 4062
+        // Append a run of frames over a file, then validate the mapping
+        // and hash entries land where the geometry says.
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "idx.shm")
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let raw = std.os.into_raw(move fd)
+        let frames: Vec<u64> = [3, 7, 11, 2]
+        sqlb.shm.append_frames(raw, 1, frames.view_of(), 0)?
+        let buf = std.sys.Fs.read(path)?
+        let b = buf.view_of()
+        // Block 0 mapping starts at 136; entry j (0-based) = frame j+1,
+        // little-endian (the shm is native byte order).
+        let m0 = b[136].to_u64() | (b[137].to_u64() << 8) | (b[138].to_u64() << 16) | (b[139].to_u64() << 24)
+        let m2 = b[144].to_u64() | (b[145].to_u64() << 8) | (b[146].to_u64() << 16) | (b[147].to_u64() << 24)
+        assert m0 == 3
+        assert m2 == 11
+        // Hash entry for frame 1 (pgno 3): (3*383) & 8191 = 1149; the slot
+        // holds the 1-based index 1, little-endian, at 16384 + 1149*2.
+        let h1149 = b[16384 + 1149 * 2].to_u64() | (b[16384 + 1149 * 2 + 1].to_u64() << 8)
+        assert h1149 == 1
+        // Frame 4 (pgno 2): (2*383) & 8191 = 766; slot value 4.
+        let h766 = b[16384 + 766 * 2].to_u64() | (b[16384 + 766 * 2 + 1].to_u64() << 8)
+        assert h766 == 4
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+test "shm write lock semantics: blocking probe" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        // Does blood's RangeExclusive BLOCK or fail EAGAIN when another
+        // process holds the byte? python takes the lock and holds it 1.5s;
+        // blood probes immediately after. Elapsed time tells which.
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "lk.shm")
+        std.sys.Fs.write(path, Vec.filled(4096, 0))?
+        let script = std.path.join(dir.path(), "hold.py")
+        std.sys.Fs.write(script, b"import fcntl, struct, sys, time\nfd = open(sys.argv[1], \"r+b\")\nfcntl.fcntl(fd, 6, struct.pack(\"hhqqi\", 1, 0, 120, 1, 0))\nopen(sys.argv[2], \"w\").write(\"1\")\ntime.sleep(1.5)\n")?
+        let ready = std.path.join(dir.path(), "ready")
+        let sh = std.sys.command("sh")
+        std.sys.arg(mut sh, "-c")
+        std.sys.arg(mut sh, "python3 ${script} ${path} ${ready} >/dev/null 2>&1 &")
+        let out0 = std.sys.Process.run(sh)?
+        let _ = out0
+        // Wait until python actually holds the lock (it signals via the
+        // ready file) — python's startup would otherwise race the probe.
+        let spins: u64 = 0
+        while !std.sys.Fs.exists(ready)? && spins < 2000000 {
+            spins = spins + 1
+        }
+        assert std.sys.Fs.exists(ready)?
+        let t0 = std.sys.Clock.now()
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        let res = try { sqlb.shm.lock_write(raw)?; "OK" } catch {
+            e => {
+                std.sys.Stdio.eprintln("lock err kind: ${e.kind}")
+                "FAIL"
+            }
+        }
+        let elapsed = std.sys.Clock.now() - t0
+        // RangeExclusive is the non-blocking form: with python holding the
+        // byte, lock_write must spin (bounded) and then fail WouldBlock —
+        // elapsed is clearly nonzero but far below python's 1.5s hold.
+        std.sys.Stdio.eprintln("lock probe: res=${res} elapsed=${elapsed}")
+        assert res == "FAIL"
+        assert elapsed > 100000
+        assert elapsed < 1_400_000_000
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+
+test "shm read-lock probe sees a python shared lock" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        // python holds F_RDLCK on byte 123 (a read transaction); the probe
+        // must report byte 123 held and byte 124 free — and must not
+        // disturb the field: after blood's probes, python still takes a
+        // shared lock on 124 (which would fail if the probe left an
+        // exclusive lock behind).
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "lk.shm")
+        std.sys.Fs.write(path, Vec.filled(4096, 0))?
+        let script = std.path.join(dir.path(), "holdrd.py")
+        std.sys.Fs.write(script, b"import fcntl, struct, sys, time, os\nfd = open(sys.argv[1], \"r+b\")\ndef rd(off): fcntl.fcntl(fd, 6, struct.pack(\"hhqqi\", 0, 0, off, 1, 0))\nrd(123)\nwith open(sys.argv[2], \"w\") as f:\n    f.write(\"1\")\ntime.sleep(0.5)\ntry:\n    rd(124)\n    v = \"FREE\"\nexcept OSError:\n    v = \"HELD\"\nwith open(sys.argv[3] + \".tmp\", \"w\") as f:\n    f.write(v)\nos.rename(sys.argv[3] + \".tmp\", sys.argv[3])\ntime.sleep(0.2)\n")?
+        let ready = std.path.join(dir.path(), "ready")
+        let verdict = std.path.join(dir.path(), "verdict")
+        let sh = std.sys.command("sh")
+        std.sys.arg(mut sh, "-c")
+        std.sys.arg(mut sh, "python3 ${script} ${path} ${ready} ${verdict} >/dev/null 2>&1 &")
+        let out0 = std.sys.Process.run(sh)?
+        let _ = out0
+        let spins: u64 = 0
+        while !std.sys.Fs.exists(ready)? && spins < 2000000 {
+            spins = spins + 1
+        }
+        assert std.sys.Fs.exists(ready)?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        // Probe 123 (held by python) and 124 (free), twice each: the probe
+        // must be stable and non-disturbing.
+        let p123a = sqlb.shm.probe_read(raw, 123)
+        let p124a = sqlb.shm.probe_read(raw, 124)
+        let p123b = sqlb.shm.probe_read(raw, 123)
+        std.sys.Stdio.eprintln("probe: 123=${p123a} 124=${p124a} 123b=${p123b}")
+        assert p123a == true
+        assert p124a == false
+        assert p123b == true
+        assert sqlb.shm.readers_active(raw) == true
+        // python's verdict on 124 after the probes: FREE means the probe
+        // left no exclusive lock behind.
+        let vspins: u64 = 0
+        while !std.sys.Fs.exists(verdict)? && vspins < 4000000 {
+            vspins = vspins + 1
+        }
+        assert std.sys.Fs.exists(verdict)?
+        let vraw = std.sys.Fs.read(verdict)?
+        let vtxt = std.text.from_utf8(vraw.view_of().to_vec()) ?? "?"
+        std.sys.Stdio.eprintln("verdict: ${vtxt}")
+        assert vtxt == "FREE"
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+
+test "shm write lock serializes across processes" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "lk.shm")
+        std.sys.Fs.write(path, Vec.filled(4096, 0))?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let raw = std.os.into_raw(move fd)
+        sqlb.shm.lock_write(raw)?
+        // While blood holds byte 120, python's non-blocking fcntl lock on
+        // the same byte must lose.
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, """
+import fcntl, struct, sys
+fd = open(sys.argv[1], "r+b")
+try:
+    fcntl.fcntl(fd, 6, struct.pack("hhqqi", 1, 0, 120, 1, 0))
+    print("ACQUIRED")
+except OSError as e:
+    print("BLOCKED errno=" + str(e.errno))
+""")
+        std.sys.arg(mut cmd, path)
+        let out = std.sys.Process.run(cmd)?
+        assert (out.stdout.find("BLOCKED") ?? u64.MAX) != u64.MAX
+        sqlb.shm.unlock_write(raw)?
+        // After the release, python gets it.
+        let out2 = std.sys.Process.run(cmd)?
+        assert (out2.stdout.find("ACQUIRED") ?? u64.MAX) != u64.MAX
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}
+
+test "append_frames handles a block boundary crossing" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        // Block 0 covers frames 1-4062, block 1 covers 4063-8158 (iZero is
+        // the frame BEFORE the block's first). A commit crossing the
+        // boundary used to drag frame 4062 into block 1 as index 0 — an
+        // underflow trap at 1-in-4096 odds per commit, first hit by the
+        // PGO WAL workload's 5000-commit run.
+        let dir = std.r#test.TempDir.with_prefix("sqlb-shm")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "bnd.shm")
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let raw = std.os.into_raw(move fd)
+        let fns: Vec<u64> = [77, 88]
+        sqlb.shm.append_frames(raw, 4062, fns.view_of(), 4061)?
+        let buf = std.sys.Fs.read(path)?
+        let b = buf.view_of()
+        // Block 0: frame 4062 -> mapping index 4062 (0-based 4061) at
+        // 136 + 4061*4 = 16380, little-endian pgno 77.
+        let m0 = b[16380].to_u64() | (b[16381].to_u64() << 8) |
+            (b[16382].to_u64() << 16) | (b[16383].to_u64() << 24)
+        assert m0 == 77
+        // Block 1 (at 32768): frame 4063 -> mapping index 1 at offset 0,
+        // pgno 88.
+        let m1 = b[32768].to_u64() | (b[32769].to_u64() << 8) |
+            (b[32770].to_u64() << 16) | (b[32771].to_u64() << 24)
+        assert m1 == 88
+        // Hash entries: (77*383) & 8191 = 4915 holds block 0's index 4062;
+        // (88*383) & 8191 = 936 holds block 1's index 1.
+        let h0 = b[16384 + 4915 * 2].to_u64() | (b[16384 + 4915 * 2 + 1].to_u64() << 8)
+        assert h0 == 4062
+        let h1 = b[32768 + 16384 + 936 * 2].to_u64() | (b[32768 + 16384 + 936 * 2 + 1].to_u64() << 8)
+        assert h1 == 1
+        let fd2 = std.os.from_raw(raw)
+        std.sys.Fs.close_quiet(move fd2)
+    }
+}

@@ -98,12 +98,20 @@ byte-for-byte compatible in both directions: commits append frames to
 single `fdatasync` — no journal file, and the db file itself is untouched
 until a checkpoint. Reads are served from an in-memory wal index rebuilt
 on open; closing the database runs the checkpoint (frames fold into the db
-file, `-wal`/`-shm` removed), so the file is always self-contained. A
-python-written hot wal is recovered by sqlb (and vice versa), including
-`kill -9` crashes in both directions; sqlb can even append its own commits
-onto a wal python left behind. No `-shm` file is written (single-writer
-v1; python readers rebuild the index from `-wal`), and there is no
-auto-checkpoint — the wal lives for the life of a session.
+file), so the file is self-contained. A python-written hot wal is recovered
+by sqlb (and vice versa), including `kill -9` crashes in both directions;
+sqlb can even append its own commits onto a wal python left behind.
+
+WAL mode also writes SQLite's `-shm` wal-index on every commit (header in
+two copies, 32 KiB index blocks, the exact hash addressing — byte-verified
+against python's), which makes commits visible **live**: a python
+connection sees sqlb's inserts without reopening, and a per-statement
+refresh lets sqlb see python's (or a second sqlb process's) commits the
+same way — concurrent readers never block the writer (an fcntl write lock
+serializes writers; readers just walk the wal). The close-checkpoint probes
+the shm read locks: with readers present it is passive (the wal and shm
+survive for their snapshots); without, it deletes them as before. There is
+no auto-checkpoint — the wal lives for the life of a session.
 
 The cost of delete mode is one extra file write + fsync per commit (~3.5 ms
 on the test disk): commit-dominated workloads sit at parity with
@@ -134,9 +142,11 @@ commits); the remaining journal modes (`TRUNCATE`/`PERSIST`) and
 - Transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), crash-safe commits via
   SQLite's rollback journal **and** WAL mode (`PRAGMA journal_mode=WAL`,
   both `kill -9` tested in both directions against CPython's sqlite3),
-  persistent SQLite-format files, CLI one-shot + REPL with the sqlite3
-  shell's list-mode output
-- 124 tests: codec boundary vectors from the C source, randomized b-tree
+  live concurrent readers (the `-shm` wal-index + per-statement refresh:
+  python and sqlb see each other's commits without reopening —
+  `tests/concurrency_battery.py`), persistent SQLite-format files, CLI
+  one-shot + REPL with the sqlite3 shell's list-mode output
+- 135 tests: codec boundary vectors from the C source, randomized b-tree
   fuzz against sorted models (including index trees under random
   collation/direction KeyInfos), end-to-end SQL
 

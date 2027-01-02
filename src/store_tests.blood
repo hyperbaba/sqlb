@@ -559,3 +559,259 @@ test "a crashed fresh-database commit recovers to an empty database" {
         sqlb.store.Store.close(move s2)?
     }
 }
+
+
+test "a live reader sees a foreign writer's commits" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "live.db")
+        let w = sqlb.db.Db.open(path)?
+        w.run("PRAGMA journal_mode=WAL")?
+        w.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        w.run("INSERT INTO t VALUES (1, 'a')")?
+        // The reader opens while the writer is idle, then keeps reading
+        // while the writer commits: every statement must see the newest
+        // committed state, without reopening.
+        let r = sqlb.db.Db.open(path)?
+        let r1 = r.run("SELECT v FROM t")?
+        if r1 is sqlb.exec.StmtResult.Rows(_, rows1) {
+            assert rows1.len() == 1
+            assert rows1[0][0] is sqlb.value.Value.Text("a")
+        } else {
+            assert false
+        }
+        w.run("INSERT INTO t VALUES (2, 'b')")?
+        w.run("INSERT INTO t VALUES (3, 'c')")?
+        let r2 = r.run("SELECT v FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 3
+            assert rows2[0][0] is sqlb.value.Value.Text("a")
+            assert rows2[1][0] is sqlb.value.Value.Text("b")
+            assert rows2[2][0] is sqlb.value.Value.Text("c")
+        } else {
+            assert false
+        }
+        // Schema changes arrive the same way: the cookie bump in the merged
+        // page 1 reloads the reader's schema on its next statement.
+        w.run("CREATE TABLE u(x)")?
+        w.run("INSERT INTO u VALUES (9)")?
+        let r3 = r.run("SELECT x FROM u")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert rows3[0][0] is sqlb.value.Value.Int(9)
+        } else {
+            assert false
+        }
+        // Mid-session both sidecars exist.
+        assert std.sys.Fs.exists("${path}-wal")?
+        assert std.sys.Fs.exists("${path}-shm")?
+        sqlb.db.Db.close(move r)?
+        // No foreign read locks (same process): the close was a full
+        // checkpoint — the sidecars are gone and the file is complete.
+        assert !std.sys.Fs.exists("${path}-wal")?
+        assert !std.sys.Fs.exists("${path}-shm")?
+        // The writer's own view survives its sidecar's removal (the
+        // wal-vanished path resets to the db file).
+        let r4 = w.run("SELECT v FROM t")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 3
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move w)?
+        let f = sqlb.db.Db.open(path)?
+        let r5 = f.run("SELECT v FROM t")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5.len() == 3
+        } else {
+            assert false
+        }
+        let r6 = f.run("SELECT x FROM u")?
+        if r6 is sqlb.exec.StmtResult.Rows(_, rows6) {
+            assert rows6.len() == 1
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move f)?
+    }
+}
+
+test "two writers merge: a transaction's commit adopts foreign frames" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "twow.db")
+        let w1 = sqlb.db.Db.open(path)?
+        w1.run("PRAGMA journal_mode=WAL")?
+        w1.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        w1.run("INSERT INTO t VALUES (1, 'a')")?
+        // w2 opens after the first commit, then works inside a transaction:
+        // the per-statement refresh is skipped from BEGIN on, so w2's COMMIT
+        // must catch up with w1's later commit itself (the refresh walk runs
+        // under the shm write lock, verifying the real wal frames).
+        let w2 = sqlb.db.Db.open(path)?
+        w2.run("BEGIN")?
+        w1.run("INSERT INTO t VALUES (2, 'b')")?
+        w2.run("CREATE TABLE u(x)")?
+        w2.run("INSERT INTO u VALUES (7)")?
+        w2.run("COMMIT")?
+        // Both writers see both tables' rows...
+        let r1 = w1.run("SELECT v FROM t")?
+        if r1 is sqlb.exec.StmtResult.Rows(_, rows1) {
+            assert rows1.len() == 2
+        } else {
+            assert false
+        }
+        let r2 = w2.run("SELECT v FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+            assert rows2[0][0] is sqlb.value.Value.Text("a")
+            assert rows2[1][0] is sqlb.value.Value.Text("b")
+        } else {
+            assert false
+        }
+        let r3 = w2.run("SELECT x FROM u")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 1
+            assert rows3[0][0] is sqlb.value.Value.Int(7)
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move w1)?
+        sqlb.db.Db.close(move w2)?
+        // ...and a fresh open confirms the file holds everything.
+        let f = sqlb.db.Db.open(path)?
+        let r4 = f.run("SELECT v FROM t")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 2
+        } else {
+            assert false
+        }
+        let r5 = f.run("SELECT x FROM u")?
+        if r5 is sqlb.exec.StmtResult.Rows(_, rows5) {
+            assert rows5.len() == 1
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move f)?
+    }
+}
+
+test "a stale wal-index cannot hide wal frames from the reader" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "stale.db")
+        let w = sqlb.db.Db.open(path)?
+        w.run("PRAGMA journal_mode=WAL")?
+        w.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        w.run("INSERT INTO t VALUES (1, 'a')")?
+        let r = sqlb.db.Db.open(path)?
+        // Rewind both shm header copies' mxFrame to 0 (recomputing the
+        // header checksums) — the state a crashed publisher leaves behind.
+        // python's reader trusts such a header and loses the frames past
+        // mxFrame; sqlb's reader walks the wal directly and must not.
+        let shm = std.sys.Fs.read("${path}-shm")?
+        let sb = shm
+        let zi: u64 = 0
+        while zi < 4 {
+            sb[16 + zi] = 0
+            sb[64 + zi] = 0
+            zi += 1
+        }
+        let c0 = sqlb.shm.cksum(sb.view_of(), 0, 40, 0)
+        sb[40] = ((c0 >> 56) & 0xff).to_u8()
+        sb[41] = ((c0 >> 48) & 0xff).to_u8()
+        sb[42] = ((c0 >> 40) & 0xff).to_u8()
+        sb[43] = ((c0 >> 32) & 0xff).to_u8()
+        sb[44] = ((c0 >> 24) & 0xff).to_u8()
+        sb[45] = ((c0 >> 16) & 0xff).to_u8()
+        sb[46] = ((c0 >> 8) & 0xff).to_u8()
+        sb[47] = (c0 & 0xff).to_u8()
+        let c1 = sqlb.shm.cksum(sb.view_of(), 48, 40, 0)
+        sb[88] = ((c1 >> 56) & 0xff).to_u8()
+        sb[89] = ((c1 >> 48) & 0xff).to_u8()
+        sb[90] = ((c1 >> 40) & 0xff).to_u8()
+        sb[91] = ((c1 >> 32) & 0xff).to_u8()
+        sb[92] = ((c1 >> 24) & 0xff).to_u8()
+        sb[93] = ((c1 >> 16) & 0xff).to_u8()
+        sb[94] = ((c1 >> 8) & 0xff).to_u8()
+        sb[95] = (c1 & 0xff).to_u8()
+        std.sys.Fs.write("${path}-shm", sb)?
+        // The reader keeps seeing committed rows, and further foreign
+        // commits still flow through.
+        let r1 = r.run("SELECT v FROM t")?
+        if r1 is sqlb.exec.StmtResult.Rows(_, rows1) {
+            assert rows1.len() == 1
+            assert rows1[0][0] is sqlb.value.Value.Text("a")
+        } else {
+            assert false
+        }
+        w.run("INSERT INTO t VALUES (2, 'b')")?
+        let r2 = r.run("SELECT v FROM t")?
+        if r2 is sqlb.exec.StmtResult.Rows(_, rows2) {
+            assert rows2.len() == 2
+        } else {
+            assert false
+        }
+        w.run("INSERT INTO t VALUES (3, 'c')")?
+        let r3 = r.run("SELECT v FROM t")?
+        if r3 is sqlb.exec.StmtResult.Rows(_, rows3) {
+            assert rows3.len() == 3
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move r)?
+        sqlb.db.Db.close(move w)?
+        let f = sqlb.db.Db.open(path)?
+        let r4 = f.run("SELECT v FROM t")?
+        if r4 is sqlb.exec.StmtResult.Rows(_, rows4) {
+            assert rows4.len() == 3
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move f)?
+    }
+}
+
+test "a staged transaction survives a foreign full checkpoint unlinking the wal" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "stagekeep.db")
+        let w1 = sqlb.db.Db.open(path)?
+        w1.run("PRAGMA journal_mode=WAL")?
+        w1.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        w1.run("INSERT INTO t VALUES (1, 'a')")?
+        // w1 stages a larger transaction — page allocations included —
+        // while a foreign connection closes.
+        w1.run("BEGIN")?
+        let i: u64 = 2
+        while i <= 100 {
+            w1.run("INSERT INTO t VALUES (${i}, 'x${i}')")?
+            i += 1
+        }
+        // The foreign close-checkpoint folds the committed frames and
+        // unlinks wal+shm (no python-style read mark is held, so it is a
+        // full checkpoint). w1's next refresh finds the wal gone: its
+        // staged pages — and its allocator state, which is ahead of the db
+        // file — must survive the reset, or the COMMIT that follows writes
+        // stale (or zero) pages over work already done.
+        let w2 = sqlb.db.Db.open(path)?
+        sqlb.db.Db.close(move w2)?
+        assert !std.sys.Fs.exists("${path}-wal")?
+        w1.run("COMMIT")?
+        sqlb.db.Db.close(move w1)?
+        let f = sqlb.db.Db.open(path)?
+        let r = f.run("SELECT v FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 100
+            assert rows[0][0] is sqlb.value.Value.Text("a")
+            assert rows[99][0] is sqlb.value.Value.Text("x100")
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move f)?
+    }
+}

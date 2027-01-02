@@ -291,7 +291,10 @@ pub fn main() -> u8 needs { std.sys.Host, std.sys.Env, std.os.Libc, std.os.FdAtS
             let out = std.bytes.Bytes.new()
             let code = run_catched(mut db, text, mut out)
             flush_out(mut out)?
+            // The close-checkpoint is the file's last word: a failed
+            // statement must not leave the wal uncheckpointed either.
             if code != 0 {
+                sqlb.db.Db.close(move db)?
                 return 1
             }
         }
