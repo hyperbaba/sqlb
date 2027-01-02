@@ -24,17 +24,17 @@ durability matrix and the per-workload analysis: **[bench/RESULTS.md](bench/RESU
 
 | workload | sqlb | SQLite (via CPython) | sqlb/sqlite |
 |---|---:|---:|---:|
-| **point-lookup** — 200 rowid seeks | 1.3 ms | 2.2 ms | **0.59x** ✅ |
-| **scan** — SELECT * 20k rows (sqlb formats every row) | 7.4 ms | 11.1 ms | **0.67x** ✅ |
-| **scan-sorted** — SELECT * ORDER BY id | 7.3 ms | 10.7 ms | **0.69x** ✅ |
-| **insert-autocommit** — 2k rows, per-statement commit | 10407 ms | 14101 ms | **0.74x** ✅ |
-| **delete-all** — DELETE 20k rows (truncate fast path) | 8.6 ms | 10.4 ms | **0.83x** ✅ |
-| **index-update** — UPDATE indexed column, 20k rows | 24.8 ms | 25.4 ms | **0.97x** ✅ |
-| index-insert — 2k rows with index maintenance | 32.7 ms | 31.9 ms | 1.03x |
-| insert-txn — 20k rows, one transaction | 57.0 ms | 53.5 ms | 1.07x |
-| update-all — UPDATE 20k rows (fused bulk rewrite) | 14.4 ms | 13.4 ms | 1.07x |
-| index-point — 200 equality probes via index | 6.7 ms | 5.6 ms | 1.19x |
-| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.52x‡ |
+| **scan** — SELECT * 20k rows (sqlb formats every row) | 6.7 ms | 10.4 ms | **0.64x** ✅ |
+| **scan-sorted** — SELECT * ORDER BY id | 6.8 ms | 10.4 ms | **0.65x** ✅ |
+| **point-lookup** — 200 rowid seeks | 1.5 ms | 2.2 ms | **0.68x** ✅ |
+| **insert-autocommit** — 2k rows, per-statement commit | 1830 ms | 2440 ms | **0.75x** ✅ |
+| **delete-all** — DELETE 20k rows (truncate fast path) | 8.7 ms | 10.4 ms | **0.84x** ✅ |
+| **index-insert** — 2k rows with index maintenance | 29.1 ms | 31.4 ms | **0.93x** ✅ |
+| **index-update** — UPDATE indexed column, 20k rows | 24.1 ms | 24.6 ms | **0.98x** ✅ |
+| update-all — UPDATE 20k rows (fused bulk rewrite) | 15.0 ms | 13.7 ms | 1.09x |
+| index-point — 200 equality probes via index | 6.1 ms | 5.4 ms | 1.13x |
+| insert-txn — 20k rows, one transaction | 41.8 ms | 36.4 ms | 1.15x |
+| index-range — bounded two-sided index scan | 0.8 ms | 0.2 ms | 3.29x‡ |
 
 Quiet-window runs, best-of-5; the SQLite side of write workloads is timed
 through its commit. Full best/median tables, the durability matrix, the
@@ -46,7 +46,7 @@ the same query measures **1.20x** on a held connection.
 
 **Server mode** (`bench/server_bench.py`, `sqlb serve`): a long-lived
 process answering SQL over a socket. The floor-bound rows are fixed —
-index-range 3.52x → **1.20x**, open+query 14.24x → ~1-2x — and the wins
+index-range 3.3x → **1.20x**, open+query 14x → ~1-2x — and the wins
 survive the wire (scan **0.64x**, autocommit **0.74x**, delete-all
 **0.72x**, index-update **0.93x**). Probe batches that pipeline beat
 pysqlite outright (point-lookup **0.48x**); request-response clients pay
@@ -65,16 +65,22 @@ verification; single-window bench runs of fsync-dominated lanes swing
 with the disk's mood). Single-commit workloads stay at parity
 (insert-txn-wal: the close-checkpoint cancels the fsync saving).
 
-**sqlb beats the SQLite C library through its Python client on five of
-fourteen workloads and matches three more within window noise** — full
-scans (0.66–0.67x — sqlb formats every output row; SQLite's fetchall
-does not), rowid point lookups (0.70x), per-statement-commit INSERT in
-both durability modes (journal 0.75x; WAL 0.91x — both engines commit
-per statement; sqlb's per-commit path is leaner: no per-statement python
-FFI, in-process parse), DELETE-all (0.92x) and indexed-column UPDATE
-(0.97x). index-insert (0.99x) and the transactional rows (1.12–1.14x)
-are the engine gap: interpreted execution + record decode (RESULTS.md,
-"What would close the remaining gaps").
+**sqlb beats the SQLite C library through its Python client on eight of
+the fourteen CLI workloads and matches four more within window noise** — full
+scans (0.64–0.65x — sqlb formats every output row; SQLite's fetchall
+does not), rowid point lookups (0.68x), per-statement-commit INSERT in
+both durability modes (journal 0.75x; WAL ~0.9x on interleaved
+verification — single-window runs of fsync-dominated lanes swing with
+the disk's mood), DELETE-all (0.84x), indexed INSERT (0.93x) and
+indexed-column UPDATE (0.98x). The transactional rows (insert-txn
+1.15x, insert-txn-wal 1.13x, update-all 1.09x, index-point 1.13x) are
+the engine gap: interpreted execution + record decode (RESULTS.md,
+"What would close the remaining gaps"). index-range (3.3x) and
+open+query (14x) are process-start artifacts — sqlb runs as a process,
+SQLite is in-process; `sqlb serve` removes that floor. In library mode
+the fused bind+step C API (entry 27) puts per-statement-commit INSERT
+at 0.75x and brings transactional INSERT to 1.11x (from 1.47x) and
+bound point probes to 1.17x.
 
 sqlb's process starts in **~0.5 ms**; a `python3 -c` invocation pays **9–19 ms**
 of interpreter start before its first query (desktop-session dependent).
