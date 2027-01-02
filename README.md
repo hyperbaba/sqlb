@@ -56,23 +56,25 @@ naive client.
 **WAL mode** (`PRAGMA journal_mode=WAL`, SQLite's frame format, both
 directions crash-tested): sqlb's own autocommit commit path runs ~34%
 faster than its delete-mode path (interleaved A/B: 10.6 s → 6.9 s per
-2000 commits — one `fdatasync`, no journal file), but WAL removes
-delete-mode's journal file from pysqlite's commit too (14.2 s → 5.1 s),
-so the WAL autocommit row reads 1.36x — the interpreted per-commit cost
-is what is left standing. Single-commit workloads stay at parity
-(insert-txn-wal 0.96x: the close-checkpoint cancels the fsync saving).
+2000 commits — one `fdatasync`, no journal file). Auto-checkpointing
+(past 1000 frames the wal folds into the db file and restarts; the file
+is reused, not truncated) makes the per-commit fsync cheap — a reused
+wal syncs faster than a ever-growing one — and the WAL autocommit lane
+moved from 1.36x slower than pysqlite to **0.91x** (interleaved
+verification; single-window bench runs of fsync-dominated lanes swing
+with the disk's mood). Single-commit workloads stay at parity
+(insert-txn-wal: the close-checkpoint cancels the fsync saving).
 
-**sqlb beats the SQLite C library through its Python client on six of
-eleven workloads and matches three more within window noise** — rowid
-point lookups (0.59x), full scans (0.67–0.69x — sqlb formats every output
-row; SQLite's fetchall does not), per-statement-commit INSERT (0.74x —
-both engines journal every commit; sqlb's per-commit path is leaner: no
-per-statement python FFI, in-process parse), DELETE-all (0.83x) and
-indexed-column UPDATE (0.97x). index-insert (1.03x), insert-txn (1.07x)
-and update-all (1.07x) are at parity (single-commit rows move ±0.1x with
-window noise): the rollback journal (a correctness feature, not a speed
-one) gave both engines the same per-commit durability sequence, and on
-single-commit workloads the engines are even.
+**sqlb beats the SQLite C library through its Python client on five of
+fourteen workloads and matches three more within window noise** — full
+scans (0.66–0.67x — sqlb formats every output row; SQLite's fetchall
+does not), rowid point lookups (0.70x), per-statement-commit INSERT in
+both durability modes (journal 0.75x; WAL 0.91x — both engines commit
+per statement; sqlb's per-commit path is leaner: no per-statement python
+FFI, in-process parse), DELETE-all (0.92x) and indexed-column UPDATE
+(0.97x). index-insert (0.99x) and the transactional rows (1.12–1.14x)
+are the engine gap: interpreted execution + record decode (RESULTS.md,
+"What would close the remaining gaps").
 
 sqlb's process starts in **~0.5 ms**; a `python3 -c` invocation pays **9–19 ms**
 of interpreter start before its first query (desktop-session dependent).

@@ -840,7 +840,13 @@ single dominant term left on the write path.
       - Verification: a new store test (1200 inserts: bounded wal, live
         reader across restarts, self-contained file), a 6th battery lane
         (same shape, cross-process, python reading live through every
-        restart), and the full gate on the PGO build.
+        restart), and the full gate on the PGO build. Full bench after:
+        the WAL autocommit lane read 0.20x in one window (the disk was
+        unusually kind to sqlb's runs — fsync-dominated lanes swing
+        minutes-to-minutes); interleaved verification in a later window:
+        **0.87–0.97x, best 0.909x** — from 1.36–1.40x slower than
+        pysqlite to parity-or-ahead. The other lanes moved within their
+        historical bands (scan 0.67x, point 0.70x, txn rows 1.12–1.14x).
 
 ## Fairness notes
 
