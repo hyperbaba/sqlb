@@ -848,6 +848,52 @@ single dominant term left on the write path.
         pysqlite to parity-or-ahead. The other lanes moved within their
         historical bands (scan 0.67x, point 0.70x, txn rows 1.12–1.14x).
 
+27. **The fused bind+step C API path — one library entry per row, 1.3x on
+    the prepared-statement loop** (the first optimization aimed at the C
+    ABI; the engine itself was untouched).
+      - The measurement: every `@export` call is a separate entry into the
+        Blood runtime and pays a fixed `std.hot` box-table lookup. A phase
+        bench (trampoline vs box floor vs a real bind) put the bare trampoline
+        at **4-6 ns** and the box lookup at **~155 ns** — `with_box` (no
+        Option) was no cheaper (200 ns), and a shared box no faster (156 ns),
+        so it is the lookup itself, not the wrapper. A per-index bind+step
+        loop therefore pays that five times per row (4 binds + step) ≈
+        825 ns/row — most of the gap between sqlb's library mode and an
+        embedded C engine on write-heavy loops (ins-txn-lib read 1.47x while
+        the CLI's parse-per-statement insert-txn read 1.13x: the C API's
+        per-call crossings, not the engine, were the difference).
+      - What was added: `sqlb_bind_step(db, vals, n)` binds a whole batch of
+        `BindVal` slots and steps in ONE entry (the shape pysqlite's
+        `execute(params)` / PDO use), and `sqlb_bind_values(db, vals, n)`
+        bulk-binds without stepping. `BindVal` is a flat `@repr(C)` struct
+        (idx, kind, ival, dval, `const uint8_t *text`) — `--emit-header`
+        emits the typedef and the `SQLB_BIND_*` kind constants from the
+        `@export`ed consts automatically. The per-index API is unchanged and
+        remains the bind-once/step-many path. A text bind reads the C string
+        with a `std.Unsafe` byte loop (a `CStr` field is rejected in a struct
+        slice; a plain nullable `Ptr<u8>` is not).
+      - Measured (interleaved, best-of-N, same window): bulk `bind_values`
+        alone is **202 ns/row vs 780 ns/row** for four per-index binds
+        (**3.86x**, 578 ns saved on the binds alone); the full fused
+        bind+step loop is **1.306x** (2276 vs 2972 ns/row, 696 ns saved —
+        the extra over the bind-only delta is cache locality: one box
+        session per row keeps the Conn hot). The official bench confirms:
+        **ins-txn-lib 1.47x → 1.11x** (sqlb 57.8 ms → 42.6 ms) — library
+        mode is now at parity with the CLI's insert path (42.6 vs 41.8 ms;
+        the per-call crossings, not the engine, were the gap). point-lib is
+        unchanged (1.15x → 1.17x): a point probe is b-tree seek + cell read,
+        not box lookups, so there was nothing to win there. The bench now
+        drives the fused path.
+      - A 5-run A/B first read 0.98x (fused *slower*) — the machine's
+        minute-to-minute swing; 20 runs settled it at 1.31x with a stable
+        steady state. Best-of-N needs enough runs to reach the fast window.
+      - Verification: the C API test gained a bulk-bind section (fused
+        insert, bind_values+step, empty-vals-steps-current-binds, NULL-text
+        -> empty string, bad-kind/idx error codes, bad handles) and the
+        python cross-check now asserts the three bulk rows (including an
+        int bound into a TEXT column coming back as text — column affinity
+        holds through the bulk path).
+
 ## Fairness notes
 
 - The SQLite side of insert-autocommit/scan/lookup pays CPython FFI per

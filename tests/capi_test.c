@@ -185,11 +185,82 @@ int main(void) {
     rc = sqlb_exec(db, "SELECT name FROM t WHERE id = 1;");
     CHECK(rc == 0, "exec after finalize rc=%d", rc);
 
+    /* --- bulk bind + step (the fused path) --- */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare bulk rc=%d", rc);
+    {
+        struct sqlb_capi_BindVal bv[4];
+        memset(bv, 0, sizeof bv);
+        bv[0].idx = 1; bv[0].kind = SQLB_BIND_INT;    bv[0].ival = 11;
+        bv[1].idx = 2; bv[1].kind = SQLB_BIND_TEXT;   bv[1].text = (const uint8_t *)"bulk-one";
+        bv[2].idx = 3; bv[2].kind = SQLB_BIND_DOUBLE; bv[2].dval = 1.25;
+        bv[3].idx = 4; bv[3].kind = SQLB_BIND_INT;    bv[3].ival = 1100;
+        rc = sqlb_bind_step(db, bv, 4);
+        CHECK(rc == 0, "bind_step rc=%d msg=%s", rc, (sqlb_errmsg(db, (uint8_t*)buf, sizeof buf), buf));
+    }
+    rc = sqlb_exec(db, "SELECT name, val, n FROM t WHERE id = 11;");
+    CHECK(rc == 0 && sqlb_row_count(db) == 1, "bulk-one select rows=%lld", (long long)sqlb_row_count(db));
+    txt(db, 0, 0, buf, sizeof buf); CHECK(strcmp(buf, "bulk-one") == 0, "bulk-one name = '%s'", buf);
+    txt(db, 0, 2, buf, sizeof buf); CHECK(strcmp(buf, "1100") == 0, "bulk-one n = '%s'", buf);
+
+    /* bulk bind (no step) then step */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare bulk2 rc=%d", rc);
+    {
+        struct sqlb_capi_BindVal bv[4];
+        memset(bv, 0, sizeof bv);
+        bv[0].idx = 1; bv[0].kind = SQLB_BIND_INT;    bv[0].ival = 12;
+        bv[1].idx = 2; bv[1].kind = SQLB_BIND_NULL;               /* NULL name */
+        bv[2].idx = 3; bv[2].kind = SQLB_BIND_TEXT;   bv[2].text = NULL; /* NULL text -> "" */
+        bv[3].idx = 4; bv[3].kind = SQLB_BIND_INT;    bv[3].ival = 1200;
+        rc = sqlb_bind_values(db, bv, 4);
+        CHECK(rc == 0, "bind_values rc=%d msg=%s", rc, (sqlb_errmsg(db, (uint8_t*)buf, sizeof buf), buf));
+        rc = sqlb_step(db);
+        CHECK(rc == 0, "step after bind_values rc=%d", rc);
+    }
+    rc = sqlb_exec(db, "SELECT name, val FROM t WHERE id = 12;");
+    CHECK(rc == 0 && sqlb_row_count(db) == 1, "bulk-two select");
+    txt(db, 0, 1, buf, sizeof buf); CHECK(strcmp(buf, "") == 0 && sqlb_cell_type(db, 0, 1) == 3, "NULL text -> empty string, type=%lld", (long long)sqlb_cell_type(db, 0, 1));
+    CHECK(sqlb_cell_type(db, 0, 0) == 5, "SQLB_BIND_NULL name is NULL, type=%lld", (long long)sqlb_cell_type(db, 0, 0));
+
+    /* empty vals steps with the current binds (no re-bind) */
+    rc = sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?, ?);");
+    CHECK(rc == 0, "prepare bulk3 rc=%d", rc);
+    {
+        struct sqlb_capi_BindVal bv[4];
+        memset(bv, 0, sizeof bv);
+        bv[0].idx = 1; bv[0].kind = SQLB_BIND_INT;  bv[0].ival = 13;
+        bv[1].idx = 2; bv[1].kind = SQLB_BIND_INT;  bv[1].ival = 130;
+        bv[2].idx = 3; bv[2].kind = SQLB_BIND_INT;  bv[2].ival = 1300;
+        bv[3].idx = 4; bv[3].kind = SQLB_BIND_INT;  bv[3].ival = 13000;
+        rc = sqlb_bind_values(db, bv, 4);
+        CHECK(rc == 0, "bind_values3 rc=%d", rc);
+        rc = sqlb_bind_step(db, NULL, 0);
+        CHECK(rc == 0, "bind_step empty steps current binds rc=%d", rc);
+    }
+    rc = sqlb_exec(db, "SELECT n FROM t WHERE id = 13;");
+    CHECK(rc == 0 && sqlb_row_count(db) == 1, "bulk-three select");
+    txt(db, 0, 0, buf, sizeof buf); CHECK(strcmp(buf, "13000") == 0, "bulk-three n = '%s'", buf);
+
+    /* bulk-bind error codes */
+    {
+        struct sqlb_capi_BindVal bv[1];
+        memset(bv, 0, sizeof bv);
+        bv[0].idx = 1; bv[0].kind = 9;                       /* unknown kind */
+        CHECK(sqlb_bind_values(db, bv, 1) == -4, "bind_values bad kind != -4");
+        bv[0].kind = SQLB_BIND_INT; bv[0].idx = 0;            /* idx 0 */
+        CHECK(sqlb_bind_values(db, bv, 1) == -3, "bind_values idx 0 != -3");
+        bv[0].idx = 40000;                                    /* idx too big */
+        CHECK(sqlb_bind_values(db, bv, 1) == -3, "bind_values idx 40000 != -3");
+    }
+
     /* --- bad handle --- */
     CHECK(sqlb_prepare(12345, "SELECT 1;") == 9, "prepare bad handle != 9");
     CHECK(sqlb_step(12345) == 9, "step bad handle != 9");
     CHECK(sqlb_bind_int(12345, 1, 1) == 9, "bind_int bad handle != 9");
     CHECK(sqlb_bind_text(12345, 1, "x") == 9, "bind_text bad handle != 9");
+    CHECK(sqlb_bind_values(12345, NULL, 0) == 9, "bind_values bad handle != 9");
+    CHECK(sqlb_bind_step(12345, NULL, 0) == 9, "bind_step bad handle != 9");
     CHECK(sqlb_reset(12345) == 9, "reset bad handle != 9");
     CHECK(sqlb_finalize(12345) == 9, "finalize bad handle != 9");
     CHECK(sqlb_close(12345) == 1, "close bad handle != 1");
@@ -203,7 +274,7 @@ int main(void) {
     db = sqlb_open("capi_test.db");
     CHECK(db != 0, "reopen");
     rc = sqlb_exec(db, "SELECT name FROM t ORDER BY id;");
-    CHECK(rc == 0 && sqlb_row_count(db) == 4, "reopen select rows=%lld", (long long)sqlb_row_count(db));
+    CHECK(rc == 0 && sqlb_row_count(db) == 7, "reopen select rows=%lld", (long long)sqlb_row_count(db));
     txt(db, 2, 0, buf, sizeof buf); CHECK(strcmp(buf, "") == 0 && sqlb_cell_type(db, 2, 0) == 5, "reopened NULL name");
     CHECK(sqlb_close(db) == 0, "reopen close");
 

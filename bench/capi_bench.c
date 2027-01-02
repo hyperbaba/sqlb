@@ -69,21 +69,25 @@ int main(int argc, char **argv) {
     }
     if (is_point) {
         char buf[128];
+        struct sqlb_capi_BindVal bv[1];
         for (long i = 1; i <= n; i++) {
-            if (sqlb_bind_int(db, 1, i) != 0) die("bind", db);
-            if (sqlb_step(db) != 0) die("step", db);
+            /* the fused path: bind + step in one library entry */
+            bv[0].idx = 1; bv[0].kind = SQLB_BIND_INT; bv[0].ival = i;
+            if (sqlb_bind_step(db, bv, 1) != 0) die("bind_step", db);
             /* read the cell like an embedder would */
             if (sqlb_cell_text(db, 0, 0, (uint8_t *)buf, sizeof buf) < 0) die("cell", db);
         }
     } else {
         char name[64];
+        struct sqlb_capi_BindVal bv[4];
         for (long i = 1; i <= n; i++) {
             snprintf(name, sizeof name, "row-number-%ld", i);
-            if (sqlb_bind_int(db, 1, i) != 0) die("bind id", db);
-            if (sqlb_bind_text(db, 2, name) != 0) die("bind name", db);
-            if (sqlb_bind_double(db, 3, i * 1.1) != 0) die("bind r", db);
-            if (sqlb_bind_int(db, 4, i % 997) != 0) die("bind n", db);
-            if (sqlb_step(db) != 0) die("step", db);
+            /* the fused path: a whole row's binds + the step in one entry */
+            bv[0].idx = 1; bv[0].kind = SQLB_BIND_INT;    bv[0].ival = i;
+            bv[1].idx = 2; bv[1].kind = SQLB_BIND_TEXT;   bv[1].text = (const uint8_t *)name;
+            bv[2].idx = 3; bv[2].kind = SQLB_BIND_DOUBLE; bv[2].dval = i * 1.1;
+            bv[3].idx = 4; bv[3].kind = SQLB_BIND_INT;    bv[3].ival = i % 997;
+            if (sqlb_bind_step(db, bv, 4) != 0) die("bind_step", db);
         }
     }
     if (is_txn) {

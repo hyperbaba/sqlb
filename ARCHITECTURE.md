@@ -289,7 +289,13 @@ above and are the natural next steps.
   slots are 1-based but capped at 32766 (no SQLITE_MAX_VARIABLE_NUMBER
   machinery); blob values with embedded NULs are not bindable (CStr is
   NUL-terminated — use a literal); `sqlb_reset` keeps the bind count
-  (filling with NULL), like sqlite3_reset.
+  (filling with NULL), like sqlite3_reset. On top of the per-index
+  `sqlb_bind_*`/`sqlb_step`, a fused path — `sqlb_bind_step` (bind a
+  `BindVal` batch and step in one entry) and `sqlb_bind_values` (bulk-bind
+  without stepping) — collapses a bind/step loop's per-row library entries
+  from five to one (each `@export` pays a fixed ~155 ns box lookup;
+  RESULTS.md entry 27). `BindVal` is a flat `@repr(C)` struct; the header's
+  `SQLB_BIND_*` kind constants come from `@export`ed consts.
 - Statement cache: the bound-statement path (`Db.run_bound`) caches parsed
   statements per connection, keyed on the exact text (the parse is a pure
   function of the text), so a bind loop's identical SQL skips the parse on

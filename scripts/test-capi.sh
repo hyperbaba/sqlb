@@ -35,9 +35,13 @@ import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "integrity_check"
 rows = c.execute("SELECT id, name FROM t ORDER BY id").fetchall()
-assert [r[0] for r in rows] == [1, 2, 3, 5], rows
+assert [r[0] for r in rows] == [1, 2, 3, 5, 11, 12, 13], rows
 assert rows[0][1] == "dup" and rows[1][1] == "bob", rows
 assert rows[2][1] is None and rows[3][1] is None, rows
+# the bulk-path rows: fused bind_step, bind_values+step, bind_values+empty-step
+assert rows[4][1] == "bulk-one", rows       # SQLB_BIND_TEXT
+assert rows[5][1] is None, rows             # SQLB_BIND_NULL
+assert rows[6][1] == "130", rows            # SQLB_BIND_INT into a TEXT column (affinity)
 c.close()
 print("capi db: python cross-check ok")
 PY

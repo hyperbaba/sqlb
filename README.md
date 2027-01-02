@@ -233,13 +233,13 @@ completion and its result stays readable until the next exec/step:
 ```c
 #include "sqlb.h"
 uint64_t db = sqlb_open("test.db");                 // 0 = failure
-sqlb_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);");
-sqlb_exec(db, "INSERT INTO t VALUES (1, 42);");
-sqlb_exec(db, "SELECT id, v FROM t;");
+sqlb_exec(db, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, r REAL);");
+sqlb_exec(db, "INSERT INTO t VALUES (1, 'alice', 42);");
+sqlb_exec(db, "SELECT id, name, r FROM t;");
 for (int64_t r = 0; r < sqlb_row_count(db); r++) {
     char buf[64];
     sqlb_cell_text(db, r, 0, (uint8_t *)buf, sizeof buf);   // "1"
-    sqlb_cell_text(db, r, 1, (uint8_t *)buf, sizeof buf);   // "42"
+    sqlb_cell_text(db, r, 1, (uint8_t *)buf, sizeof buf);   // "alice"
     sqlb_cell_type(db, r, 0);                                // 1 = integer
 }
 char err[256];
@@ -248,13 +248,36 @@ if (sqlb_exec(db, "SELECT * FROM nosuch") != 0)
 sqlb_close(db);
 ```
 
-Prepared statements — the prepare-once/step-many path for app loops:
+Prepared statements — the prepare-once/step-many path for app loops. The
+fast path is `sqlb_bind_step`, which binds a whole row's values and steps in
+ONE call (the shape pysqlite's `execute(params)` / PDO use):
 
 ```c
-sqlb_prepare(db, "INSERT INTO t VALUES (?, ?);");    // parse once
+sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?);");   // parse once
+struct sqlb_capi_BindVal v[3];
+for (int i = 1; i <= 1000000; i++) {
+    v[0] = (struct sqlb_capi_BindVal){ .idx=1, .kind=SQLB_BIND_INT,  .ival=i };
+    v[1] = (struct sqlb_capi_BindVal){ .idx=2, .kind=SQLB_BIND_TEXT, .text=(const uint8_t *)"value" };
+    v[2] = (struct sqlb_capi_BindVal){ .idx=3, .kind=SQLB_BIND_DOUBLE, .dval=i * 1.5 };
+    sqlb_bind_step(db, v, 3);                          // bind + step, one entry
+}
+sqlb_finalize(db);
+```
+
+Each `@export` call is a separate entry into the library and pays a fixed
+box-lookup (~155 ns, measured), so a loop that binds parameter-by-parameter
+and then steps pays it once per call. `sqlb_bind_step` collapses a row's
+binds and its step into a single entry — **1.3x** on a write-heavy bind/step
+loop (RESULTS.md entry 27). `sqlb_bind_values` bulk-binds without stepping
+(the bind-once/step-many shape). The per-index API is still there and is the
+way to bind once and step many:
+
+```c
+sqlb_prepare(db, "INSERT INTO t VALUES (?, ?, ?);");
 for (int i = 1; i <= 1000000; i++) {
     sqlb_bind_int(db, 1, i);                          // 1-based slots
     sqlb_bind_text(db, 2, "value");
+    sqlb_bind_double(db, 3, i * 1.5);
     sqlb_step(db);                                    // run with the binds
 }
 sqlb_finalize(db);

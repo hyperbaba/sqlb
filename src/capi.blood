@@ -179,6 +179,125 @@ priv fn Conn.bind_value(mut conn: Conn, idx: u64, move v: sqlb.value.Value) -> i
     return 0
 }
 
+// ---------------------------------------------------------------------------
+// bulk bind + step (the fused path)
+// ---------------------------------------------------------------------------
+//
+// Every sqlb_* call is a separate entry into the library, and each entry
+// pays a fixed box-table lookup (~155 ns, measured). A bind+step loop that
+// drives the per-index API pays that five times per row (4 binds + step),
+// which is most of the gap to an embedded C engine on write-heavy loops.
+// The bulk path below collapses a whole row's binds and its step into ONE
+// entry — the shape pysqlite's execute(params) and PDO use — cutting the
+// per-row crossings from five to one. The per-index API is unchanged and
+// remains the way to bind once and step many.
+
+/// One bind entry for the bulk path: slot `idx` (1-based) receives the
+/// value named by `kind`. The payload field is the one `kind` selects; the
+/// others are ignored. `kind` values are the SQLB_BIND_* constants.
+///
+/// C layout (32 bytes): idx/kind are int32, ival int64, dval double, text
+/// a `const unsigned char *` (NUL-terminated; NULL binds the empty string,
+/// and is never read unless kind == SQLB_BIND_TEXT).
+@repr(C)
+pub struct BindVal {
+    pub idx: i32
+    pub kind: i32
+    pub ival: i64
+    pub dval: f64
+    pub text: std.ffi.Ptr<u8>
+}
+
+// sqlb_bind_step / sqlb_bind_values `kind` values.
+@export("SQLB_BIND_NULL")
+pub const BIND_NULL: i32 = 0
+@export("SQLB_BIND_INT")
+pub const BIND_INT: i32 = 1
+@export("SQLB_BIND_DOUBLE")
+pub const BIND_DOUBLE: i32 = 2
+@export("SQLB_BIND_TEXT")
+pub const BIND_TEXT: i32 = 3
+
+/// Read a NUL-terminated C string from a raw pointer into an owned str.
+/// A NULL pointer is the empty string (the bind contract: text is only
+/// read when kind == SQLB_BIND_TEXT, where the caller always passes a live
+/// pointer, but a NULL is tolerated rather than trapped).
+priv fn cstr_to_str(p: std.ffi.Ptr<u8>) -> str needs { std.Unsafe } {
+    if std.ffi.Ptr.is_null(p) {
+        return ""
+    }
+    // Length first (no allocation), then one copy and one UTF-8 check.
+    let n: u64 = 0
+    while std.ffi.Ptr.read_at<u8>(p, n) != 0 {
+        n += 1
+    }
+    let v: Vec<u8> = Vec.filled(n, 0)
+    let i: u64 = 0
+    while i < n {
+        v[i] = std.ffi.Ptr.read_at<u8>(p, i)
+        i += 1
+    }
+    return std.Vec.to_str(v) ?? ""
+}
+
+/// Apply a whole batch of bind values in ONE call: validate every slot,
+/// grow the bind vector once to the highest slot, then store each value.
+/// This is the bulk form of bind_value; it returns the same codes (0 ok,
+/// -2 no prepared statement, -3 index out of range, -4 unknown kind) and
+/// leaves conn.err set on failure. A duplicate slot is last-wins.
+priv fn Conn.bind_values(mut conn: Conn, vals: [BindVal]) -> i32 needs { std.Unsafe } {
+    if conn.prepared is .None {
+        conn.err = "no prepared statement"
+        return -2
+    }
+    // Validate every slot and kind first, and find the highest slot, so the
+    // vector is grown once and a bad entry leaves the binds untouched.
+    let n = conn.binds.len()
+    let hi: u64 = 0
+    let i: u64 = 0
+    while i < vals.len() {
+        let e = vals[i]
+        if e.idx == 0 || e.idx > 32766 {
+            conn.err = "bind index out of range (1-based, max 32766)"
+            return -3
+        }
+        if e.kind < 0 || e.kind > 3 {
+            conn.err = "bind kind ${e.kind} out of range (0=null 1=int 2=double 3=text)"
+            return -4
+        }
+        if e.idx.to_u64() > hi {
+            hi = e.idx.to_u64()
+        }
+        i += 1
+    }
+    if n < hi {
+        let nb: Vec<sqlb.value.Value> = Vec.filled(hi, sqlb.value.Value.Null)
+        let gi: u64 = 0
+        while gi < n {
+            nb[gi] = conn.binds[gi].clone()
+            gi += 1
+        }
+        conn.binds = nb
+    }
+    // Store the values (all slots validated; text is the only allocation).
+    let i2: u64 = 0
+    while i2 < vals.len() {
+        let e = vals[i2]
+        if e.kind == 0 {
+            conn.binds[(e.idx - 1).to_u64()] = sqlb.value.Value.Null
+        } else if e.kind == 1 {
+            conn.binds[(e.idx - 1).to_u64()] = sqlb.value.Value.Int(e.ival)
+        } else if e.kind == 2 {
+            conn.binds[(e.idx - 1).to_u64()] = sqlb.value.Value.Real(e.dval)
+        } else {
+            conn.binds[(e.idx - 1).to_u64()] = sqlb.value.Value.Text(cstr_to_str(e.text).clone())
+        }
+        i2 += 1
+    }
+    conn.err = ""
+    return 0
+}
+
 /// Parse exactly one statement and store it as the connection's prepared
 /// statement, clearing the previous binds. (The parse is not cached:
 /// prepare/step is the explicit path; sqlb_exec/run keeps its own cache.)
@@ -684,6 +803,52 @@ pub fn sqlb_step(db: u64) -> i32 {
     provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
         let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
             return conn.step_prepared()
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind a whole batch of values and step the prepared statement, in ONE
+/// call — the fused "execute with parameters" path for bind/step loops
+/// (the shape pysqlite's execute(params) and PDO use). Each entry in `vals`
+/// is one slot (see BindVal / SQLB_BIND_*); the step then runs with exactly
+/// those bind values. This is the low-crossing path: one library entry per
+/// row instead of one per bind plus one for the step.
+///
+/// Returns 0 on success, a bind code (-2 no prepared statement, -3 index
+/// out of range, -4 unknown kind) when a bind fails before stepping, or the
+/// step's execution error code (sqlb_errmsg explains it). `vals` may be
+/// NULL/empty to step with the connection's current bind values.
+@export("sqlb_bind_step")
+pub fn sqlb_bind_step(db: u64, vals: [BindVal]) -> i32 {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys, std.Unsafe } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            let bc = conn.bind_values(vals)
+            if bc != 0 {
+                return bc
+            }
+            return conn.step_prepared()
+        })
+        if out is .Some(code) {
+            return code
+        }
+        return 9
+    }
+}
+
+/// Bind a whole batch of values without stepping (the bulk form of the
+/// per-index sqlb_bind_* calls): one library entry sets every slot. Use it
+/// to load a statement's binds in one call, then sqlb_step (possibly many
+/// times). Returns 0, -2 (no prepared statement), -3 (index out of range),
+/// -4 (unknown kind) or 9 (invalid handle).
+@export("sqlb_bind_values")
+pub fn sqlb_bind_values(db: u64, vals: [BindVal]) -> i32 {
+    provide { std.sys.Host, std.Unsafe } {
+        let out = std.hot.try_with_box_mut(db, |mut conn: Conn| -> i32 {
+            return conn.bind_values(vals)
         })
         if out is .Some(code) {
             return code

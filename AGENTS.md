@@ -21,7 +21,10 @@ sqlb project notes:
   optimization history go in bench/RESULTS.md, the showcase table in README.md.
 - C ABI surface: `src/capi.blood` (cdylib) — exec + prepared statements
   (`sqlb_prepare`/`sqlb_bind_int`/`double`/`text`/`null` (1-based)/`sqlb_step`/
-  `sqlb_reset`/`sqlb_finalize`; one prepared per connection) + result
+  `sqlb_reset`/`sqlb_finalize`; one prepared per connection) + a fused bulk
+  path (`sqlb_bind_step` = bind a `BindVal` batch and step in ONE entry,
+  `sqlb_bind_values` = bulk-bind without stepping; `BindVal` is a flat
+  `@repr(C)` struct, kinds are the `@export`ed `SQLB_BIND_*` consts) + result
   accessors. Test it with `./scripts/test-capi.sh` (builds the lib + header,
   runs tests/capi_test.c against CPython-written fixtures, then python
   cross-checks the C-written db). Blood FFI facts learned the hard way while
@@ -33,6 +36,21 @@ sqlb project notes:
   wraps the closure's return in another Option (return a tuple to avoid the
   double wrap); `CStr` returns are frame-arena-backed and only a narrow checker
   shape passes, so strings go OUT through caller `mut [u8]` buffers instead.
+  Perf + struct-slice facts (the fused-bind work, RESULTS.md entry 27): every
+  `@export` call pays a fixed `std.hot` box-table lookup — measured ~155 ns
+  (bare trampoline 4-6 ns; `with_box` no-Option and a shared box are NOT
+  cheaper), so a per-index bind+step loop pays it 5x/row and a fused
+  bind_values+step call pays it 1x (bulk bind 202 vs 780 ns/row for 4
+  per-index binds; full loop 1.3x). In a `[Struct]` slice parameter a
+  `CStr` field is rejected ("invalid slice") but a plain nullable
+  `std.ffi.Ptr<u8>` is fine — read it with a `std.Unsafe` `Ptr.read_at<u8>`
+  byte loop (no bulk read exists; `CStr.to_str` is not reachable from a
+  `Ptr`). `@export`ed module consts emit as `#define`s in `--emit-header`,
+  and `@repr(C)` structs referenced by an `@export` get their typedef +
+  size/align static_asserts emitted automatically (no `abi.C` derive needed —
+  and `abi` is pkg/, not bound by default). A 5-run best-of-N A/B read the
+  fused loop 0.98x (machine swing); 20 runs settled it at 1.31x — run enough
+  trials to reach the fast window.
 - More Blood lessons from the statement-cache/prepare work: a tail
   `return f()` on a failing call is rejected — write `return f()?`; `Map.get`
   returns V and RAISES `std.NotFound` (not an Option); `is` pattern bindings
