@@ -929,6 +929,12 @@ parity (the journal equalized the commit-dominated rows). What is left:
    (item 2) or a leaner fetch loop, not fewer allocations. The write side
    (UPDATE/DELETE/index rebuild) still decodes to `Vec<Value>` and
    re-encodes; in-place cell editing for same-size rewrites is unexplored.
+   (The INSERT side was investigated after entry 27 and is *not* the
+   problem: instrumenting the b-tree shows 98.4% of sequential inserts land
+   in the in-place fast path — extract/split is rare — so the ~1.1x write
+   gap is interpreted record-encode + page-write work spread thin, not
+   b-tree churn. `blood profile --alloc` cannot see the C API path: it
+   needs a Blood main binary to emit the stats, and capi_bench is plain C.)
 2. **VDBE-style compiled statements / a bytecode cache** — the statement
    cache (entry 20) removed the parse for repeated text and prepare/step
    covers explicit reuse loops; what remains is the per-statement cost of
