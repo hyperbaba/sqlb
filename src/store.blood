@@ -41,6 +41,9 @@ const VERSION_NUMBER: u64 = 3045000
 /// writer's bigEndCksum flag; readers accept either).
 const WAL_MAGIC: u64 = 0x377f0682
 const WAL_VERSION: u64 = 3007000
+/// SQLite's default auto-checkpoint threshold, in wal frames: past it the
+/// wal is folded into the db file and restarted (see auto_restart).
+const WAL_AUTOCHECKPOINT: u64 = 1000
 
 /// Validated header + freelist state read at open, before the Store exists.
 priv struct OpenInfo {
@@ -456,6 +459,45 @@ priv fn reset_cache_keep_dirty(mut s: Store) {
     }
 }
 
+/// Adopt the db file as the whole truth after the wal view collapsed (it
+/// vanished under a foreign full checkpoint, or a fresh-empty incarnation
+/// replaced it — an auto-checkpoint restart): the connection's STAGED pages
+/// and its allocator state survive (both are ahead of the file — their
+/// pops/allocations are not committed yet), everything else comes from the
+/// checkpointed header. Foreign allocator changes since the last refresh
+/// are lost — v1's last-writer-wins semantics cover concurrent committers.
+priv fn adopt_db_file(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+    let staged = !s.dirty.is_empty()
+    let old_npages = s.npages
+    let old_free = s.free.clone()
+    let old_fl_head = s.fl_head
+    let old_fl_count = s.fl_count
+    reset_cache_keep_dirty(mut s)
+    let dsize = std.sys.Fs.stat(s.path)?.len
+    let info = open_info(s.raw, dsize, s.wal_map, 0)?
+    s.npages = info.npages
+    s.change_counter = info.change_counter
+    s.schema_cookie = info.schema_cookie
+    s.user_version = info.user_version
+    s.app_id = info.app_id
+    s.encoding = info.encoding
+    s.free = info.free
+    s.fl_head = info.fl_head
+    s.fl_count = info.fl_count
+    s.disk_pages = dsize / s.page_size
+    if staged {
+        // The connection's own allocator state is AHEAD of the db file
+        // (its freelist pops and page allocations are not committed yet):
+        // adopting the db file's would hand out pages it still has staged.
+        if old_npages > s.npages {
+            s.npages = old_npages
+        }
+        s.free = old_free
+        s.fl_head = old_fl_head
+        s.fl_count = old_fl_count
+    }
+}
+
 priv fn wal_refresh_inner(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
     if !s.wal_on {
         return
@@ -481,39 +523,8 @@ priv fn wal_refresh_inner(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.
             s.wal_dbsize = 0
             s.wal_walk_stop = 0
             s.shm_seen = 0
-            let staged = !s.dirty.is_empty()
-            let old_npages = s.npages
-            let old_free = s.free.clone()
-            let old_fl_head = s.fl_head
-            let old_fl_count = s.fl_count
-            reset_cache_keep_dirty(mut s)
             // The checkpointed db file now carries the committed header.
-            let dsize = std.sys.Fs.stat(s.path)?.len
-            let info = open_info(s.raw, dsize, s.wal_map, 0)?
-            s.npages = info.npages
-            s.change_counter = info.change_counter
-            s.schema_cookie = info.schema_cookie
-            s.user_version = info.user_version
-            s.app_id = info.app_id
-            s.encoding = info.encoding
-            s.free = info.free
-            s.fl_head = info.fl_head
-            s.fl_count = info.fl_count
-            s.disk_pages = dsize / s.page_size
-            if staged {
-                // The connection's own allocator state is AHEAD of the db
-                // file (its freelist pops and page allocations are not
-                // committed yet): adopting the db file's would hand out
-                // pages it still has staged. Foreign allocator changes
-                // since the last refresh are lost — v1's last-writer-wins
-                // semantics cover concurrent committers.
-                if old_npages > s.npages {
-                    s.npages = old_npages
-                }
-                s.free = old_free
-                s.fl_head = old_fl_head
-                s.fl_count = old_fl_count
-            }
+            adopt_db_file(mut s)?
         }
         return
     }
@@ -582,7 +593,18 @@ priv fn wal_refresh_inner(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.
         if wi.committed {
             let one: Vec<u64> = [1]
             wal_apply_merged(mut s, one.view_of())?
+        } else {
+            // An empty fresh wal — an auto-checkpoint restart, or a crash
+            // that left only the header: the db file is the whole truth
+            // (the checkpoint before a restart made it complete).
+            adopt_db_file(mut s)?
         }
+        // The db file's extent is the physical truth for pages the wal no
+        // longer carries (a restart's fold moved them there): a stale
+        // disk_pages would reject them as "beyond the file" and hand out
+        // zeros. One stat on a path that already recovers the whole wal.
+        let dsize2 = std.sys.Fs.stat(s.path)?.len
+        s.disk_pages = dsize2 / s.page_size
         s.wal_walk_stop = wsize
         s.shm_seen = if st.ok { st.change } else { 0 }
         return
@@ -592,6 +614,12 @@ priv fn wal_refresh_inner(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.
     let stop = if wsize > 32 { (wsize - 32) / fsz } else { 0 }
     let merged = wal_walk_frames(mut s, stop)?
     wal_apply_merged(mut s, merged.view_of())?
+    // A foreign PASSIVE fold may have extended the db file without moving
+    // the wal at all (its iChange bump is what brought this path here):
+    // keep the physical extent current, or pages only the db file has get
+    // rejected as "beyond it".
+    let dsize3 = std.sys.Fs.stat(s.path)?.len
+    s.disk_pages = dsize3 / s.page_size
     // The seen-markers move only after a successful walk: a failed walk
     // must be retried by the next refresh, not skipped as "nothing changed".
     if shm_same {
@@ -1551,6 +1579,71 @@ priv fn patch_page1(mut p1: Vec<u8>, mut s: Store, fmt: u64) {
 /// frame count recovered at open, overwriting any stale frames of a
 /// crashed transaction; one fdatasync makes the whole commit durable.
 /// The in-memory index, salt state and checksum chain advance with it.
+/// Auto-checkpoint (SQLite's default threshold): past WAL_AUTOCHECKPOINT
+/// frames, fold the wal into the db file and RESTART it — a fresh header
+/// (bumped seq, new salts) at offset 0, and the next commit lays frames
+/// over the reused file. Reuse, not truncate, is the point: measured on
+/// this machine, fdatasync on a reused ~4 MB wal costs ~2.7 ms while the
+/// same append on a continuously grown 16 MB wal costs ~3.6 ms — the
+/// auto-checkpoint cycle is what keeps python's autocommit commits ~30%
+/// cheaper than sqlb's were without it (RESULTS.md entry 26).
+///
+/// Skipped while a foreign reader holds a shm read lock (a python read
+/// transaction may still be reading the old frames through the index);
+/// the next commit retries. sqlb's own readers need no protection: the
+/// salt change sends them through re-recovery, and an empty wal now
+/// adopts the db file (which the fold just made complete).
+priv fn auto_restart(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
+    if sqlb.shm.readers_active(s.shm_raw) {
+        return
+    }
+    // Fold every committed frame into the db file (passive: keep wal+shm,
+    // nBackfill marks the fold — the index reset below supersedes it).
+    checkpoint_in_place(mut s, true)?
+    // The fresh wal header: the same bytes a first commit lays, with a
+    // bumped seq and new salts so every reader/writer sees the new
+    // incarnation (a same-salt restart would let a cached view ride on
+    // stale frames — the checksum chain would not reject them).
+    let seq = s.wal_seq + 1
+    let salt0 = (s.wal_salt0 + 1) & 0xffffffff
+    let salt1 = ((salt0 ^ 0x9E3779B9) + s.page_size * 0x2545F491) & 0xffffffff
+    let b = std.bytes.Bytes.new()
+    jpush4(mut b, WAL_MAGIC)
+    jpush4(mut b, WAL_VERSION)
+    jpush4(mut b, s.page_size)
+    jpush4(mut b, seq)
+    jpush4(mut b, salt0)
+    jpush4(mut b, salt1)
+    let hck = wal_cksum(b.view_of(), 0, 24, 0)
+    jpush4(mut b, hck >> 32)
+    jpush4(mut b, hck & 0xffffffff)
+    let wn = std.os.FdAtSys.pwrite(s.wal_raw, b.view_of(), 0)?
+    if wn.to_u64() != 32 {
+        fail StoreError.Corrupted { what: "short wal restart header write" }
+    }
+    // The header is durable before the index says mxFrame=0 ...
+    let _ = std.os.Libc.fdatasync(s.wal_raw)?
+    // ... and the index reset zeroes the header copies (nBackfill with
+    // them). The blocks keep their stale entries: unreachable — readers
+    // walk the wal, and the next fresh commit's append_frames cleans the
+    // blocks it touches (mx_before=0 zeroes every slot there). The iChange
+    // counter is read BEFORE the reset (it zeroes too) and keeps rising.
+    let st0 = sqlb.shm.read_state(s.shm_raw)?
+    let change = if st0.ok { st0.change + 1 } else { 1 }
+    sqlb.shm.reset_index(s.shm_raw)?
+    sqlb.shm.write_hdr(s.shm_raw, change, s.page_size, 0, s.npages, 0, salt0, salt1)?
+    // Writer state: a fresh wal on top of a complete db file.
+    s.wal_seq = seq
+    s.wal_salt0 = salt0
+    s.wal_salt1 = salt1
+    s.wal_ck = 0
+    s.wal_mx = 0
+    s.wal_dbsize = 0
+    s.wal_walk_stop = 32
+    s.shm_seen = change
+    return
+}
+
 priv fn wal_commit(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys } fails { std.sys.IoError, std.os.Errno, StoreError } {
     let pgsz = s.page_size
     let fsz = 24 + pgsz
@@ -1687,6 +1780,11 @@ priv fn wal_commit(mut s: Store) needs { std.sys.Fs, std.os.Libc, std.os.FdAtSys
     // Our own reader-side tracking: this commit is fully walked and seen.
     s.wal_walk_stop = 32 + s.wal_mx * fsz
     s.shm_seen = change
+    // Past the threshold: fold the wal into the db file and restart it,
+    // so the wal (and its fsync cost) stays bounded.
+    if s.wal_mx >= WAL_AUTOCHECKPOINT {
+        auto_restart(mut s)?
+    }
     return
 }
 
@@ -1849,8 +1947,16 @@ priv fn checkpoint_in_place(mut s: Store, keep: bool) needs { std.sys.Fs, std.os
     let _ = std.os.Libc.fdatasync(s.raw)?
     if keep {
         // A passive checkpoint: everything up to wal_mx is in the db file.
+        // The header is re-published with a bumped iChange on top of the
+        // backfill marker: the db file's extent just grew, and a reader's
+        // cheap exit keys on iChange — the fold must not be skippable
+        // (a stale disk_pages would then reject the file's pages as
+        // "beyond it" and hand out zeros).
         if s.shm_raw >= 0 && std.sys.Fs.exists(shmpath)? {
             sqlb.shm.set_backfill(s.shm_raw, s.wal_mx)?
+            let st = sqlb.shm.read_state(s.shm_raw)?
+            let change = if st.ok { st.change + 1 } else { 1 }
+            sqlb.shm.write_hdr(s.shm_raw, change, s.page_size, s.wal_mx, s.npages, s.wal_ck, s.wal_salt0, s.wal_salt1)?
         }
     } else {
         let wpath = wal_path(s.path)

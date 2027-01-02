@@ -84,9 +84,27 @@ sqlb project notes:
   freshly created empty wal). A fresh process is always fine — sqlb's
   one-Db-per-connection model is unaffected; cross-tool WAL checks must
   use separate processes (same rule as the same-process garbage-checksum
-  quirk above it). (4) The frame checksum is a per-BYTE loop in Blood
-  (~1 ms/commit of the autocommit WAL path) — a u64-word version is an
-  open optimization if WAL autocommit ever matters.
+  quirk above it). (4) The frame checksum is a per-BYTE loop in Blood —
+  but MEASURED (differential stub builds, RESULTS.md entry 26): the WAL
+  autocommit path is 99% fdatasync; the checksum loop is ~0% of it (the
+  old "~1 ms/commit" estimate was an order of magnitude off). The real
+  lever was the fsync COST: fdatasync on a continuously grown wal
+  (~3.6 ms) vs on a REUSED one (~2.7 ms) — python's auto-checkpoint
+  restarts its wal and got that discount; sqlb now does too (past 1000
+  frames: passive fold + fresh header at offset 0, file reused not
+  truncated, skipped while a foreign reader holds a shm read lock).
+  Consequences learned the hard way: a restart leaves the wal carrying
+  only pages commits since it touched — readers must refresh
+  `disk_pages` from the db file on the re-recover/walk paths (a stale
+  value makes `read_page` reject the file's pages as "beyond it" and
+  return zeros); and a PASSIVE fold must bump iChange (the fold grows
+  the db file without moving the wal — iChange is the cheap-exit's only
+  signal). Also: `Net.listen` fails EADDRINUSE when a TIME_WAIT socket
+  holds the port — on kernel 6.8 a TIME_WAIT socket whose local port
+  came from a CLIENT connection blocks a reuse-bind on that port
+  (SO_REUSEADDR only rescues the listener-inherited case), so test
+  harnesses must pick listen ports BELOW the ephemeral range
+  (ip_local_port_range); the concurrency battery's free_port does.
 - shm / wal-index lessons (src/shm.blood + the store integration):
   (1) fcntl range locks via `std.sys.Fs.lock` are PER-PROCESS: two fds in
   one process never conflict, so lock serialization can only be proven

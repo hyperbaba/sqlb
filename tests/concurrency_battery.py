@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Concurrency battery: the -shm wal-index and the live-refresh reader,
-across process boundaries. Five lanes, each a separate concern:
+across process boundaries. Six lanes, each a separate concern:
 
   1. sqlb writes, python reads live: the server commits row by row; a
      python connection that never reopens must see every commit.
@@ -19,10 +19,14 @@ across process boundaries. Five lanes, each a separate concern:
      close-checkpoint folds the committed frames and unlinks wal+shm; A's
      COMMIT must keep its staged pages (and its allocator state) and
      recreate the wal on top of the checkpointed db file.
+  6. auto-checkpoint restarts: 1200 commits cross the 1000-frame
+     threshold under a live python reader; every restart must be ridden
+     and the wal must stay bounded.
 
 Usage: python3 tests/concurrency_battery.py [path-to-sqlb]
 """
 import os
+import random
 import signal
 import socket
 import sqlite3
@@ -44,11 +48,24 @@ def check(cond, what):
 
 
 def free_port():
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    p = s.getsockname()[1]
-    s.close()
-    return p
+    # Listen ports must stay BELOW the kernel's ephemeral range
+    # (ip_local_port_range, typically 32768+): a client socket that used a
+    # port as its SOURCE leaves it in TIME_WAIT, and a TIME_WAIT socket
+    # blocks a later bind/listen on that port even with SO_REUSEADDR
+    # (verified on kernel 6.8 — only the listener-inherited TIME_WAIT case
+    # is what reuse handles). Ephemeral-range listen ports collided with
+    # client source ports ~2% of server starts (the server died at listen
+    # with a bare IoError while clients hung waiting for an answer).
+    for _ in range(200):
+        p = random.randint(16384, 32700)
+        try:
+            s = socket.socket()
+            s.bind(("127.0.0.1", p))
+            s.close()
+            return p
+        except OSError:
+            continue
+    raise RuntimeError("no free port below the ephemeral range")
 
 
 class Client:
@@ -321,7 +338,45 @@ def lane5():
     check(ids == list(range(1, 32)), "lane5 ids: %s" % ids[:5])
 
 
-for lane in (lane1, lane2, lane3, lane4, lane5):
+def lane6():
+    """auto-checkpoint: 1200 commits cross the 1000-frame restart threshold
+    under a live python reader — every restart must be ridden (salt change
+    -> python re-recovery; the db file grows under it), and the wal must
+    stay bounded instead of growing one frame per commit forever."""
+    print("lane 6: auto-checkpoint restarts under a live reader", flush=True)
+    db = os.path.join(DBDIR, "lane6.db")
+    seed(db, 0)
+    port = free_port()
+    srv = start_server(db, port)
+    cl = Client(port)
+    py = sqlite3.connect(db)
+    max_wal = 0
+    for i in range(1, 1201):
+        st, n = cl.query("INSERT INTO t VALUES (%d, 'v%d')" % (i, i))
+        check(st in ("ok", "changed"), "lane6 insert %d: %s" % (i, st))
+        if i % 100 == 0:
+            ws = os.path.getsize(db + "-wal") if os.path.exists(db + "-wal") else 0
+            if ws > max_wal:
+                max_wal = ws
+            got = py.execute("SELECT COUNT(*) FROM t").fetchone()[0]
+            check(got == i, "lane6 live count after %d: got %d" % (i, got))
+    # Without the auto-checkpoint the wal would hold 2400 frames (~9.9 MB).
+    check(max_wal <= 32 + 1002 * 4120, "lane6 wal bounded: %d" % max_wal)
+    cl.close()
+    deadline = time.time() + 10
+    while time.time() < deadline and os.path.exists(db + "-wal"):
+        time.sleep(0.02)
+    check(not os.path.exists(db + "-wal"), "lane6 wal removed on server close")
+    py.close()
+    kill(srv)
+    check(count(db) == 1200, "lane6 fresh open count")
+    c = sqlite3.connect(db)
+    ids = sorted(r[0] for r in c.execute("SELECT id FROM t"))
+    c.close()
+    check(ids == list(range(1, 1201)), "lane6 ids intact")
+
+
+for lane in (lane1, lane2, lane3, lane4, lane5, lane6):
     try:
         lane()
     except Exception as e:

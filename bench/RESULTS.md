@@ -734,7 +734,8 @@ single dominant term left on the write path.
         transaction). All crash batteries, the C API suite and the external
         integrity/stress/cross-check batteries stay green.
       - v1 limits, deliberately out: no auto-checkpoint (the wal grows
-        until a close or a foreign checkpoint), no read marks (a long
+        until a close or a foreign checkpoint — since superseded: entry
+        26 added it), no read marks (a long
         snapshot can be invalidated by a restart checkpoint — the
         vanished-wal path covers the delete case), concurrent writers to
         the SAME page are last-writer-wins (python would return
@@ -782,6 +783,64 @@ single dominant term left on the write path.
         disabled, passes with it), and a 5th battery lane (staged
         transaction vs foreign full checkpoint, cross-process — fails 3
         checks on the disabled build). The battery now runs 5 lanes.
+
+26. **Auto-checkpoint — the wal restarts, and the commit path gets 15%
+    cheaper** (the first optimization after the shm feature; also the
+    close of the "u64-word frame checksum" open item, which measurement
+    killed).
+      - The measurement that set the direction: differential stub builds
+        (checksum loop / shm block RMW / fdatasync / patch_fragmentation,
+        each stubbed in turn, interleaved best-of-N) showed the WAL
+        autocommit path is **99% fdatasync** — 7.16 s → 0.06 s per 2000
+        commits with the fsync stubbed; checksum + shm RMW + everything
+        else together are ~30 µs/commit. The "~1 ms/commit checksum"
+        estimate from the WAL work was wrong by an order of magnitude.
+      - Why python's commits were ~30% cheaper than sqlb's at equal
+        fsync counts: strace + an LD_PRELOAD fdatasync timer showed
+        python's fdatasync averaging 2.7 ms vs sqlb's 3.6 ms — same
+        machine, same window. The difference: python's auto-checkpoint
+        (1000-frame threshold) RESTARTS its wal — mxFrame=0, bumped
+        salts, file REUSED (frames overwrite old ones, size stops
+        growing). fdatasync on a reused ~4 MB wal costs ~2.7 ms; on a
+        continuously grown 16 MB wal, ~3.6 ms. With
+        `PRAGMA wal_autocheckpoint=0`, python's mean jumped to 3.63 ms —
+        exactly sqlb's — proving the mechanism.
+      - What sqlb got: past 1000 frames, a commit folds the wal into the
+        db file (passive checkpoint) and restarts it — fresh header at
+        offset 0 (bumped seq, new salts: a same-salt restart would let a
+        cached view ride stale frames the checksum chain accepts), index
+        reset, state to fresh. The file is reused, never truncated (that
+        is the point). Skipped while a foreign reader holds a shm read
+        lock (a python read transaction may still ride the old frames);
+        the next commit retries. Interleaved A/B: **0.850x** on the 2000-
+        commit workload; the sqlb-vs-python ratio moved 1.40x → 1.19x.
+      - The bug the new test caught: a live reader opened before the run
+        saw only 500 of 1200 rows. After a restart, the wal carries only
+        the pages commits since the restart touched; the rest live in the
+        db file the fold just wrote — but the reader's `disk_pages` was
+        still its open-time value (1), so `read_page` rejected the db
+        file's pages as "beyond it" and returned zeros. Fixes: the
+        re-recover and walk paths now refresh `disk_pages` from the db
+        file (one stat), and a PASSIVE fold re-publishes the shm header
+        with a bumped iChange — the fold grows the db file without moving
+        the wal, and iChange is what a reader's cheap exit keys on, so a
+        foreign passive fold must not be skippable.
+      - Also fixed, found by the same hunt: `sqlb serve` died at startup
+        ~2% of the time with a bare `std.sys.IoError` — `Net.listen`
+        fails EADDRINUSE when a TIME_WAIT socket holds the port number.
+        On kernel 6.8, a TIME_WAIT socket whose local port came from a
+        CLIENT connection blocks a reuse-bind on that port (SO_REUSEADDR
+        only rescues the listener-inherited case). Test harnesses picking
+        listen ports in the ephemeral range (32768+) collided with client
+        source ports; the battery's free_port now picks below the range,
+        and a listen failure prints `cannot serve <db> on <addr>` instead
+        of the bare error. (The other "hangs" from this hunt were the
+        ad-hoc scripts' own: statements sent without the trailing newline
+        wait forever, correctly, per REPL semantics.)
+      - Verification: a new store test (1200 inserts: bounded wal, live
+        reader across restarts, self-contained file), a 6th battery lane
+        (same shape, cross-process, python reading live through every
+        restart), and the full gate on the PGO build.
 
 ## Fairness notes
 

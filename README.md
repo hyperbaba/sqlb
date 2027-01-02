@@ -110,8 +110,11 @@ refresh lets sqlb see python's (or a second sqlb process's) commits the
 same way — concurrent readers never block the writer (an fcntl write lock
 serializes writers; readers just walk the wal). The close-checkpoint probes
 the shm read locks: with readers present it is passive (the wal and shm
-survive for their snapshots); without, it deletes them as before. There is
-no auto-checkpoint — the wal lives for the life of a session.
+survive for their snapshots); without, it deletes them as before.
+Auto-checkpointing is built in: past 1000 frames the wal is folded into
+the db file and restarted (fresh header, the file reused, not truncated) —
+the wal stays bounded, and its fsyncs stay cheap (a reused file syncs
+faster than a ever-growing one: measured 2.7 ms vs 3.6 ms per commit).
 
 The cost of delete mode is one extra file write + fsync per commit (~3.5 ms
 on the test disk): commit-dominated workloads sit at parity with
@@ -146,7 +149,7 @@ commits); the remaining journal modes (`TRUNCATE`/`PERSIST`) and
   python and sqlb see each other's commits without reopening —
   `tests/concurrency_battery.py`), persistent SQLite-format files, CLI
   one-shot + REPL with the sqlite3 shell's list-mode output
-- 135 tests: codec boundary vectors from the C source, randomized b-tree
+- 136 tests: codec boundary vectors from the C source, randomized b-tree
   fuzz against sorted models (including index trees under random
   collation/direction KeyInfos), end-to-end SQL
 

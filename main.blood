@@ -255,7 +255,17 @@ priv fn serve_mode(args: Vec<str>) -> u8 needs { std.sys.Fs, std.os.Libc, std.os
         return 1
     }
     if addr_o is .Some(a) {
-        sqlb.server.serve(path, a)?
+        // A listen failure is almost always the port: report it plainly —
+        // a bare "std.sys.IoError" at startup sends everyone hunting.
+        let r = try { sqlb.server.serve(path, a)?; "ok" } catch {
+            _ => {
+                std.sys.Stdio.eprintln("sqlb: cannot serve ${path} on ${host}:${port}")
+                "fail"
+            }
+        }
+        if r == "fail" {
+            return 1
+        }
     }
     return 0
 }
