@@ -12,7 +12,7 @@ same on-disk file format, so databases are interchangeable with real SQLite
 | `src/util.c` (`sqlite3PutVarint`, `sqlite3GetVarint`) | `src/varint.blood` | 1–9 byte varints; the 9-byte form for values ≥ 2^56 where the last byte carries 8 bits |
 | `src/vdbe.c` (OP_MakeRecord), `src/vdbemem.c` | `src/record.blood` | Record codec. **Modern serial types** (3.45+): `2N+12` = N-byte BLOB, `2N+13` = N-byte TEXT (not the historic `13+N`); 0=NULL, 1–6 = 1–8-byte BE two's-complement ints, 7 = BE f64, 8/9 = ints 0/1, 10 = nochange-NULL |
 | `src/btreeInt.h` (page layout), `src/btree.c` (`fillInCell`, `btreeParseCell*`) | `src/btree.blood` (page helpers) | File header (100 B, page 1), page headers, cell pointer arrays |
-| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit runs SQLite's delete-mode journal sequence — journal (originals, `fdatasync`) → dirty pages + header (`fdatasync`) → unlink; hot journals replay on open (cross-compatible with CPython sqlite3, both directions) |
+| `src/pager.c`, `src/pcache1.c`, `src/os.c` | `src/store.blood` | File-backed page cache over `pread`/`pwrite`; freelist trunk/leaf pages; commit runs SQLite's delete-mode journal sequence — journal (originals, `fdatasync`) → dirty pages + header (`fdatasync`) → unlink; hot journals replay on open (cross-compatible with CPython sqlite3, both directions). WAL mode (`PRAGMA journal_mode=WAL`): commits append SQLite-format frames to `<db>-wal` (cumulative checksum chain, one `fdatasync` per commit), page reads consult the in-memory wal index first, and close runs the checkpoint (frames → db file, wal+shm removed) so the file is self-contained — cross-compatible with CPython sqlite3 in both directions, crash-recovery included |
 | `src/btree.c` (`balance`, `sqlite3BtreeInsert`, `btreeMoveto`) | `src/btree.blood` | Table (intkey) btrees: leaf cells `[payloadSizeVarint][rowidVarint][record]`; interior cells `[4B child][varint key]` where key = **bound on the max rowid of the subtree**; descent = first cell with `key >= target`, else rightmost pointer. Index btrees and the index invariants X1–X5: see "B-tree design" and "Index b-trees" below. |
 | `src/build.c` (schema), `sqlite_master` | `src/schema.blood` | `sqlite_master(type,name,tbl_name,rootpage,sql)`, rowid 1..n; schema cookie at file-header offset 40 |
 | `src/vdbe.c` (`applyAffinity`), `src/build.c` (`sqlite3AffinityType`) | `src/value.blood` | Affinity from declared type (INT→INTEGER; CHAR/CLOB/TEXT→TEXT; REAL/FLOA/DOUB→REAL; BLOB or none→BLOB/no-affinity; else NUMERIC); INTEGER/REAL/NUMERIC convert lossless real→int and numeric-looking text; TEXT affinity stringifies numbers |
@@ -233,11 +233,12 @@ multi-column, ASC/DESC, UNIQUE — see deviations), `INSERT`
 (`BEGIN`/`COMMIT`/`ROLLBACK` via the page cache), persistent databases on
 the SQLite file format, CLI one-shot + REPL.
 
-Not yet: `WITHOUT ROWID`, joins, aggregates, most functions, WAL mode,
-`VACUUM`, `REINDEX`, auto-vacuum, `PRAGMA` statements (check sqlb files from
-python: `PRAGMA table_info` / `integrity_check`), journal modes
-(`TRUNCATE`/`PERSIST`) and `PRAGMA synchronous`. These map 1:1 onto the
-SQLite modules above and are the natural next steps.
+Not yet: `WITHOUT ROWID`, joins, aggregates, most functions,
+`VACUUM`, `REINDEX`, auto-vacuum, `PRAGMA` statements beyond
+`journal_mode` (check sqlb files from python: `PRAGMA table_info` /
+`integrity_check`), the other journal modes (`TRUNCATE`/`PERSIST`/`MEMORY`/
+`OFF`) and `PRAGMA synchronous`. These map 1:1 onto the SQLite modules
+above and are the natural next steps.
 
 ### Deviations and limits (all fail cleanly, never misexecute)
 
@@ -302,6 +303,19 @@ SQLite modules above and are the natural next steps.
   navigation/verification and store header accessors are tested library
   surface for the next grammar steps) and `silent_catch` (the CLI's
   catch-all arms report a generic message and continue, by design).
+- WAL mode v1: the on-disk format is SQLite's (frame layout, cumulative
+  checksum chain, recovery semantics — verified byte-for-byte against
+  CPython sqlite3 in both directions, including `kill -9` crashes), but
+  the runtime is single-writer: no `-shm` file is written (a python
+  reader rebuilds the wal index from `-wal` when it is absent), there is
+  one connection at a time, no auto-checkpoint (the wal grows for the
+  life of a session; `sqlb serve` connections checkpoint on close), and
+  the checkpoint runs only at close / `journal_mode=DELETE`. Reads are
+  served from the in-memory wal index, so a long write session holds one
+  Vec per committed page — the same bound as SQLite's own index.
+  `PRAGMA journal_mode` also applies immediately inside an explicit
+  transaction (python refuses: "cannot change into wal mode from within
+  a transaction"); the mode switch's page-1 write is not rolled back.
 
 ## Cross-tool verification
 
@@ -320,6 +334,14 @@ directions against CPython's `sqlite3` (3.45.1):
   sqlb, and its schema (`CREATE TABLE t(x)`) loads from `sqlite_master`.
 - `sqlite_master.sql` round-trips: sqlb stores each statement's exact text
   (no trailing `;`), python re-parses it and vice versa.
+- WAL mode, both directions: python's hot `-wal` (with its `-shm`) is
+  recovered by sqlb — committed transactions visible, the in-flight one
+  invisible — and sqlb appends its own commits onto the same wal file
+  (salts and the checksum chain continue); sqlb's `-wal` is recovered by
+  python (no `-shm` present: python rebuilds the index). `kill -9`
+  batteries crash each engine mid-WAL in both directions; the other side
+  always recovers to `integrity_check` ok with per-transaction-atomic row
+  counts.
 
 ## C API (embedding)
 
@@ -395,3 +417,13 @@ on the wire (scan 0.64x, autocommit 0.74x, delete-all 0.72x,
 index-update 0.93x), and pipelined probe batches beat pysqlite outright
 (point-lookup 0.48x) — while request-response clients pay ~35-40 µs of
 round trip per statement, the honest naive-client number.
+
+The CLI table also carries the two WAL-mode write rows
+(`PRAGMA journal_mode=WAL` on both sides, close-checkpoint included):
+insert-txn-wal sits at parity (0.96x — one commit, so the checkpoint
+cost cancels the fsync saving), and insert-autocommit-wal reads 1.36-1.45x
+across windows — WAL removes delete-mode's per-commit journal file from
+BOTH engines (interleaved A/B: pysqlite's autocommit drops 14.2 s → 5.1 s;
+sqlb's 10.6 s → 6.9 s, a ~34% faster own commit path), and what remains is
+the interpreted per-commit cost (parse + the byte-loop frame checksum)
+against pysqlite's C commit. See bench/RESULTS.md → WAL mode.

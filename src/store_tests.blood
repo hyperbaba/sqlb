@@ -166,29 +166,138 @@ test "a non-database file is refused" {
     }
 }
 
-test "a WAL-mode file is refused" {
+test "a WAL-mode file opens as WAL" {
     provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
         let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
         defer dir.close_quiet()
         let path = std.path.join(dir.path(), "wal.db")
         let s = sqlb.store.Store.open(path)?
-        let pg = sqlb.store.Store.alloc_page(mut s)
-        sqlb.store.Store.write_page(mut s, pg, Vec.filled(4096, 0))?
+        sqlb.store.Store.alloc_page(mut s)
+        sqlb.store.Store.alloc_page(mut s)
+        let page = sqlb.store.Store.read_page(mut s, 2)?
+        page[0] = 7
+        sqlb.store.Store.write_page(mut s, 2, move page)?
         sqlb.store.Store.commit(mut s)?
         sqlb.store.Store.close(move s)?
-        // Patch write-version to 2 (WAL) in place.
+        // Patch write-version to 2 (WAL) in place, as a previous WAL life
+        // would have left it. The file must open — and stay in WAL mode —
+        // with no wal file present.
         let buf = std.sys.Fs.read(path)?
-        assert buf.len() == 4096
+        assert buf.len() == 8192
         buf[18] = 2
         std.sys.Fs.write(path, buf)?
-        let ok = try {
-            let s = sqlb.store.Store.open(path)?
-            sqlb.store.Store.close(move s)?
-            true
-        } catch {
-            _ => false
+        let s = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.journal_mode(s) == "wal"
+        // The committed content is still readable.
+        let p = sqlb.store.Store.read_page(mut s, 2)?
+        assert p[0] == 7
+        sqlb.store.Store.close(move s)?
+    }
+}
+
+test "WAL round-trip: frames on disk, self-contained after close" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "wrt.db")
+        let db = sqlb.db.Db.open(path)?
+        db.run("PRAGMA journal_mode=WAL")?
+        // The mode switch alone commits the header — no wal yet.
+        assert !std.sys.Fs.exists("${path}-wal")?
+        db.run("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?
+        db.run("INSERT INTO t VALUES (1, 'a')")?
+        db.run("INSERT INTO t VALUES (2, 'b')")?
+        // Mid-session the wal exists and starts with the WAL magic.
+        let wb = std.sys.Fs.read("${path}-wal")?
+        assert wb.len() > 32
+        assert wb[0] == 0x37 && wb[1] == 0x7f && wb[2] == 0x06 && wb[3] == 0x82
+        sqlb.db.Db.close(move db)?
+        // Close checkpointed: the wal is gone and the db is self-contained.
+        assert !std.sys.Fs.exists("${path}-wal")?
+        let db2 = sqlb.db.Db.open(path)?
+        let r = db2.run("SELECT v FROM t")?
+        if r is sqlb.exec.StmtResult.Rows(_, rows) {
+            assert rows.len() == 2
+            assert rows[0][0] is sqlb.value.Value.Text("a")
+            assert rows[1][0] is sqlb.value.Value.Text("b")
+        } else {
+            assert false
         }
-        assert !ok
+        let m = db2.run("PRAGMA journal_mode")?
+        if m is sqlb.exec.StmtResult.Rows(_, mrows) {
+            assert mrows.len() == 1
+            assert mrows[0][0] is sqlb.value.Value.Text("wal")
+        } else {
+            assert false
+        }
+        sqlb.db.Db.close(move db2)?
+    }
+}
+
+test "an interrupted WAL session recovers from the wal" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "wcr.db")
+        // Session 1: switch to WAL, write, commit — then "crash": the
+        // store goes away without closing, so the wal stays on disk.
+        {
+            let s = sqlb.store.Store.open(path)?
+            let _m = sqlb.store.Store.set_journal_mode(mut s, "wal")?
+            sqlb.store.Store.alloc_page(mut s)
+            let pg = sqlb.store.Store.alloc_page(mut s)
+            let page = sqlb.store.Store.read_page(mut s, pg)?
+            page[0] = 7
+            sqlb.store.Store.write_page(mut s, pg, move page)?
+            sqlb.store.Store.commit(mut s)?
+        }
+        assert std.sys.Fs.exists("${path}-wal")?
+        // Session 2: recovery reads the committed frames out of the wal.
+        let s = sqlb.store.Store.open(path)?
+        assert sqlb.store.Store.journal_mode(s) == "wal"
+        let p = sqlb.store.Store.read_page(mut s, 2)?
+        assert p[0] == 7
+        sqlb.store.Store.close(move s)?
+        // The clean close checkpointed the wal away.
+        assert !std.sys.Fs.exists("${path}-wal")?
+        let s2 = sqlb.store.Store.open(path)?
+        let p2 = sqlb.store.Store.read_page(mut s2, 2)?
+        assert p2[0] == 7
+        sqlb.store.Store.close(move s2)?
+    }
+}
+
+test "journal_mode switches both ways" {
+    provide { std.sys.Host, std.os.Libc, std.os.FdAtSys } {
+        let dir = std.r#test.TempDir.with_prefix("sqlb-store")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "wsw.db")
+        let s = sqlb.store.Store.open(path)?
+        let m = sqlb.store.Store.set_journal_mode(mut s, "wal")?
+        assert m == "wal"
+        // The header on disk now says WAL, and no wal file exists yet.
+        let buf = std.sys.Fs.read(path)?
+        assert buf[18] == 2 && buf[19] == 2
+        assert !std.sys.Fs.exists("${path}-wal")?
+        sqlb.store.Store.alloc_page(mut s)
+        let pg = sqlb.store.Store.alloc_page(mut s)
+        let page = sqlb.store.Store.read_page(mut s, pg)?
+        page[0] = 7
+        sqlb.store.Store.write_page(mut s, pg, move page)?
+        sqlb.store.Store.commit(mut s)?
+        // The commit went to the wal, not the db file.
+        assert std.sys.Fs.exists("${path}-wal")?
+        let m2 = sqlb.store.Store.set_journal_mode(mut s, "delete")?
+        assert m2 == "delete"
+        // Checkpointed: wal gone, header back to journal mode, and the
+        // committed page reached the db file.
+        assert !std.sys.Fs.exists("${path}-wal")?
+        let buf2 = std.sys.Fs.read(path)?
+        assert buf2[18] == 1 && buf2[19] == 1
+        assert buf2.len() == 8192
+        assert buf2[4096] == 7
+        assert sqlb.store.Store.journal_mode(s) == "delete"
+        sqlb.store.Store.close(move s)?
     }
 }
 test "the rollback journal: lifecycle and hot-journal replay" {

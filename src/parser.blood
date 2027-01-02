@@ -162,6 +162,9 @@ pub enum Stmt {
     Begin
     Commit
     Rollback
+    /// PRAGMA name [= value] — v1 covers journal_mode (read: one row with
+    /// the current mode; write: WAL or DELETE).
+    Pragma { name: str, value: Option<str> }
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,6 +1086,15 @@ priv fn P.parse_stmt(mut p: P) -> Stmt fails { ParseError } {
             p.pos += 1
             p.accept_kw("transaction")
             return .Rollback
+        }
+        if kw_eq(s, "pragma") {
+            p.pos += 1
+            let name = p.expect_name()?
+            let value: Option<str> = Option.None
+            if p.accept_punct(61) {
+                value = Option.Some(p.expect_name()?)
+            }
+            return .Pragma { name: std.text.ascii_lower_str(name), value: value }
         }
     }
     fail ParseError.Unexpected { found: tok_desc(t) }

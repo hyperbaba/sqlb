@@ -59,9 +59,30 @@ sqlb project notes:
   (kill -9 sqlb mid-run → CPython sqlite3 must recover),
   tests/pycrash_battery.py (kill -9 python mid-run → sqlb must recover) and
   tests/server_crash_battery.py (kill -9 the SERVER mid-run → CLI, python
-  and a fresh server connection must all recover). The rollback journal is
-  SQLite delete-mode format, cross-compatible both directions; recovery
-  happens in `Store.open` before the header is read.
+  and a fresh server connection must all recover). The rollback journal and
+  WAL mode are both SQLite-format, cross-compatible both directions;
+  recovery happens in `Store.open` (journal replay, then wal-index rebuild)
+  before the header is read. Both batteries carry WAL lanes.
+- WAL lessons (src/store.blood): (1) the append offset is
+  `32 + wal_mx * (24 + pgsz)` — the 32-byte wal header sits at the FRONT of
+  the file; appending at `mx * fsz` silently clobbers the previous frame's
+  page tail and every wal with ≥2 commits fails checksum on read (single-
+  commit wals hide the bug — the kill batteries caught it). (2) The db file
+  lags `npages` in WAL mode until a checkpoint: reads route through the
+  wal index first, and every path that writes the db file (journal commit,
+  checkpoint, mode switch) must keep `disk_pages` current — a stale one
+  turns post-rollback reads into zero pages. (3) python-sqlite3 quirk,
+  reproduced WITHOUT sqlb: a long-lived python connection + externally
+  deleted `-wal`/`-shm` (our close-checkpoint does this; python's own
+  last-close only deletes when no other connection exists) + a NEW
+  connection in the SAME process = "disk I/O error" (the new connection
+  reads wal-frame offsets from the stale in-process state against the
+  freshly created empty wal). A fresh process is always fine — sqlb's
+  one-Db-per-connection model is unaffected; cross-tool WAL checks must
+  use separate processes (same rule as the same-process garbage-checksum
+  quirk above it). (4) The frame checksum is a per-BYTE loop in Blood
+  (~1 ms/commit of the autocommit WAL path) — a u64-word version is an
+  open optimization if WAL autocommit ever matters.
 - Machine noise is large (load swings absolute times 2-6x); trust ratios and
   best-of-N, and measure with python subprocess timing rather than shell `date`.
 - Server mode (`sqlb serve`, src/server.blood): `std.sys.Net` is the socket

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The mirror: kill -9 PYTHON (CPython sqlite3) mid-run at random points;
-sqlb must always open a consistent database, consuming any hot journal.
+sqlb must always open a consistent database, consuming any hot journal/wal.
 Also verifies sqlb's journal bytes against the python checksum algorithm
 when a sqlb journal survives (format fidelity, byte for byte)."""
 import subprocess, time, random, os, sqlite3, struct, sys
@@ -12,12 +12,15 @@ DB = os.path.join(tempfile.mkdtemp(prefix="sqlb-pycrash"), "pycrash.db")
 PY_SCRIPT = r"""
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1], isolation_level=None)
-c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
 mode = sys.argv[2]
-if mode == "autocommit":
+if mode.startswith("wal-"):
+    c.execute("PRAGMA journal_mode=WAL")
+c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+base = mode[4:] if mode.startswith("wal-") else mode
+if base == "autocommit":
     for i in range(2000):
         c.execute("INSERT INTO t VALUES (?, ?)", (i, f"row-{i}"))
-elif mode == "txn":
+elif base == "txn":
     for b in range(200):
         c.execute("BEGIN")
         for i in range(100):
@@ -35,9 +38,11 @@ def checksum(page, nonce, pgsz):
 
 def trial(mode, seed):
     random.seed(seed)
-    for f in (DB, DB + "-journal"):
+    for f in (DB, DB + "-journal", DB + "-wal", DB + "-shm"):
         if os.path.exists(f):
             os.remove(f)
+    wal = mode.startswith("wal-")
+    leftover = DB + ("-wal" if wal else "-journal")
     with open(os.path.join(os.path.dirname(DB), "pycrash_gen.py"), "w") as f:
         f.write(PY_SCRIPT)
     p = subprocess.Popen(["python3", os.path.join(os.path.dirname(DB), "pycrash_gen.py"), DB, mode],
@@ -45,12 +50,12 @@ def trial(mode, seed):
     time.sleep(random.uniform(0.01, 0.6))
     p.kill()
     p.wait()
-    j_before = os.path.exists(DB + "-journal")
+    j_before = os.path.exists(leftover)
     # open with SQLB: must not fail; then read back with python
     r = subprocess.run([SQLB, DB, "SELECT v FROM t LIMIT 1"],
                        capture_output=True, text=True)
     open_ok = r.returncode == 0
-    j_after_sqlb = os.path.exists(DB + "-journal")
+    j_after_sqlb = os.path.exists(leftover)
     c = sqlite3.connect(DB)
     try:
         rows = c.execute("SELECT count(*) FROM t").fetchone()[0]
@@ -60,23 +65,27 @@ def trial(mode, seed):
     integ = c.execute("PRAGMA integrity_check").fetchone()[0]
     c.close()
     ok = open_ok and integ == "ok"
-    if has_table and mode == "txn" and rows % 100 != 0:
+    if has_table and mode.endswith("txn") and rows % 100 != 0:
         ok = False
+    # a wal/journal python left behind must be consumed by the sqlb open
+    # (sqlb's close checkpoints and removes it; either way it is gone)
+    if j_before:
+        ok = ok and not j_after_sqlb
     return ok, rows, j_before, j_after_sqlb, integ, open_ok
 
 fails = 0
 seen = 0
-for mode in ("autocommit", "txn"):
+for mode in ("autocommit", "txn", "wal-autocommit", "wal-txn"):
     for seed in range(6):
         ok, rows, jb, ja, integ, ook = trial(mode, seed * 613 + 7)
         if jb:
             seen += 1
         status = "ok " if ok else "FAIL"
         if not ok or jb or seed == 0:
-            print(f"{status} py-{mode:10s} seed={seed}: rows={rows} j_before={jb} j_after_sqlb={ja} integ={integ} sqlb_open={ook}")
+            print(f"{status} py-{mode:15s} seed={seed}: rows={rows} leftover_before={jb} after_sqlb={ja} integ={integ} sqlb_open={ook}")
         if not ok:
             fails += 1
-print(f"python-crash battery: {fails} failures, {seen} trials left a hot journal for sqlb")
+print(f"python-crash battery: {fails} failures, {seen} trials left a hot journal/wal for sqlb")
 
 # --- byte-level format fidelity: a sqlb journal, parsed + checksummed by python ---
 for f in (DB, DB + "-journal"):

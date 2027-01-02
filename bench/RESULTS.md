@@ -33,6 +33,16 @@ Baselines: sqlb process start **0.4 ms**; Python interpreter start **9.1 ms**.
 | index-update | UPDATE indexed column on 20k rows (fused rewrite + index rebuild) | 24.8 | 25.1 | 25.4 | 26.2 | **0.97x** |
 | index-insert | 2k rows inserted WITH index maintenance | 32.7 | 34.0 | 31.9 | 33.3 | 1.03x |
 | open+query | sqlb includes process start (0.5 ms); sqlite is in-process | 0.6 | 0.8 | 0.0 | 0.0 | 14.24x* |
+| insert-txn-wal† | 20k rows, one transaction; WAL both sides, close included | 62.6 | 66.1 | 65.2 | 66.3 | 0.96x |
+| insert-autocommit-wal† | 2k rows, per-statement commit; WAL both sides, close included | 13199 | 13496 | 9103 | 9219 | 1.45x |
+
+† The WAL rows come from the final (PGO) window, which was fsync-slow for
+every commit-heavy row (the journal control read 0.48x there, against its
+stable 0.74x). The interleaved A/B — alternating all four sides within one
+window, the methodology that cancels the drift — gives the stable numbers:
+sqlb WAL autocommit **0.66x of sqlb's own journal path** (6.9 s vs 10.6 s
+per 2000 commits), python WAL **0.36x of python's own** (5.1 s vs 14.2 s),
+WAL row **1.36x**, journal row **0.74x**. See "WAL mode" below.
 
 Single-commit workloads move ±0.1x with window noise (the SQLite side
 swings with it); the journal-phase runs read insert-txn 1.00x /
@@ -62,6 +72,13 @@ below).
   (insert-txn, update-all, index-update, index-insert) to parity: both
   engines pay the same journal create/write/fsync/unlink cost there, and
   what remains of sqlb's autocommit lead is its leaner per-commit path.
+- WAL mode (entry 23) makes sqlb's own commit path ~34% faster than its
+  delete-mode path (one `fdatasync`, no journal file per commit —
+  interleaved A/B: 10.6 s → 6.9 s per 2000 commits) — and makes pysqlite's
+  autocommit commits faster still (WAL removes delete-mode's journal file
+  from both sides: 14.2 s → 5.1 s), which is why the WAL autocommit row
+  reads 1.36x: the engine gap, not the durability work, is what is left
+  standing. See the WAL rows below.
 - **index-point (1.19x)** — the last engine-level gap: ~4000 row fetches
   through the index at ~0.2 µs/fetch of interpreted per-row cost.
 - **index-range (3.52x), open+query** — process-floor bound; the engine
@@ -97,7 +114,10 @@ CPython's `sqlite3` (the format is byte-compatible both directions; the
 `kill -9` batteries in `tests/crash_battery.py` / `tests/pycrash_battery.py`
 crash each engine at random points and check the other recovers to
 `integrity_check` ok with per-transaction-atomic row counts — 23/23 trials).
-WAL, journal modes (`TRUNCATE`/`PERSIST`) and `PRAGMA synchronous` tuning
+WAL mode (entry 23) carries the same guarantee in SQLite's wal format —
+same batteries, same both-direction recovery, plus sqlb appending onto
+python's wal and python recovering sqlb's without a `-shm`. The other
+journal modes (`TRUNCATE`/`PERSIST`) and `PRAGMA synchronous` tuning
 are out of scope (see ARCHITECTURE.md → Deviations).
 
 ## Analysis, workload by workload
@@ -224,6 +244,43 @@ Reading of the lane:
   interpreted-engine gap the CLI table shows (insert-txn 1.21x); the wire
   adds a little (answers are formatted and shipped; a pipelined batch is
   one send per drained read, not per statement).
+
+## WAL mode — the commit-path lane (bench.py WAL rows)
+
+`PRAGMA journal_mode=WAL` on both engines; the close-checkpoint is inside
+the timing on both sides (sqlb's CLI exits through it; pysqlite's
+`close()` does the same), so the durability-complete lifecycle is what is
+measured. Same scripts, same seeds, best-of-5 — plus the interleaved A/B
+(`/tmp/opencode/ab_wal.py`: all four sides alternate within one window) for
+the drift-proof deltas:
+
+| workload | sqlb best (ms) | sqlite best (ms) | sqlb/sqlite |
+|---|---|---|---|
+| insert-txn-wal (final window) | 62.6 | 65.2 | **0.96x** |
+| insert-autocommit-wal (final window) | 13199 | 9103 | 1.45x |
+| insert-autocommit-wal (interleaved A/B) | 6925 | 5109 | **1.36x** |
+
+Reading of the lane:
+
+- **WAL makes sqlb's own commit path 34% faster than its delete-mode
+  path** (interleaved A/B: 6.9 s vs 10.6 s per 2000 autocommits — one
+  `fdatasync`, no journal file create/write/unlink per commit). The same
+  A/B measures python's WAL commit at **0.36x of its own journal path**
+  (5.1 s vs 14.2 s): delete mode's per-commit journal file was pysqlite's
+  dominant commit cost, and WAL removes it from both engines at once.
+- That is why the WAL autocommit row reads 1.36x while the journal row
+  reads 0.74x: WAL shrinks python's side more than sqlb's (python's
+  journal path had more fat), and what remains standing on the WAL row is
+  the interpreted per-commit cost — sqlb's parse + byte-loop frame
+  checksum (~1 ms/commit) against pysqlite's C commit machinery. The
+  checksum word-loop optimization is the known lever (AGENTS.md).
+- Single-commit workloads stay at parity: insert-txn-wal 0.96x (1.19x in
+  the earlier window — single-commit rows move ±0.1x and more on this
+  box). One commit per run means the close-checkpoint cost cancels the
+  per-commit fsync saving; WAL pays off where commits repeat.
+- The journal control row is unaffected by any of this (0.74x in every
+  window ever measured, including the interleaved A/B) — the WAL rows
+  are new lanes, not a change to the existing ones.
 
 ## Optimizations that got here (baseline → now)
 
@@ -520,6 +577,69 @@ single dominant term left on the write path.
       pay ~35-40 µs of round trip per statement — the option to pipeline
       is the whole difference.
 
+23. **WAL mode — `PRAGMA journal_mode=WAL`** (the durability menu item,
+    option 1). The commit path folds delete mode's journal
+    create/write/fsync/db-write/fsync/unlink cycle into a single append +
+    `fdatasync` to `<db>-wal`, in SQLite's exact frame format:
+      - Format derived empirically + from the 3.45.1 source, then
+        byte-verified: 32-byte header (magic `0x377f0682`, version
+        3007000, pgsz, ckpt seq, salts, checksum over bytes 0-23 seeded
+        (0,0)); frames `[pgno][nTruncate][salt1][salt2][ck1][ck2][page]`;
+        checksum = cumulative chain (s0 += w + s1; s1 += w + s0 per
+        8-byte LE word) over frame hdr bytes 0-7 + the whole page, seeded
+        from the header checksum and continuing across frames. Every value
+        checked against python-written files before a line of sqlb code.
+      - Recovery at open (before the header is read): validate header →
+        walk frames (salt, pgno, checksum chain) → stop at the first
+        invalid frame → the last `nTruncate != 0` frame is the visible
+        commit; trailing frames of a crashed transaction stay invisible.
+        The writer then appends AT that frame count, overwriting the stale
+        tail — the same restart semantics as sqlite's walRestartLog.
+      - Reads route through the in-memory wal index (rebuilt at open)
+        before the lagging db file; `disk_pages` tracks what the file
+        actually holds (the two differ until a checkpoint — a stale
+        counter turned post-rollback reads into zero pages in testing).
+      - Close runs the checkpoint: committed frames → db file, truncate,
+        `fdatasync`, remove `-wal`/`-shm`. The file is self-contained for
+        the next opener (CLI, python, or a fresh server connection), the
+        way sqlite's last-close checkpoint leaves it.
+      - `PRAGMA journal_mode` (read: one row; write: WAL/DELETE) is the
+        interface; the mode is persistent (header bytes 18/19), the switch
+        commits the page-1 header synchronously like python's, and
+        DELETE switches back through a checkpoint. No `-shm` is written
+        (single-writer v1; python rebuilds the index from `-wal`), no
+        auto-checkpoint.
+    - Two bugs the work surfaced, both caught by the kill batteries:
+      appending at `mx * fsz` instead of `32 + mx * fsz` (the header sits
+      at the FRONT of the file) clobbered the previous frame's page tail —
+      every multi-commit wal failed checksum on read, while single-commit
+      wals (all the in-package tests) stayed green; and the missing
+      `disk_pages` maintenance above.
+    - Cross-tool verification, both directions: python's hot wal (with its
+      `-shm`) recovers in sqlb — committed transactions visible, the
+      in-flight one invisible — and sqlb appends its own commits onto the
+      same file (salts + checksum chain continue); sqlb's wal (no `-shm`)
+      recovers in python. `kill -9` batteries gained WAL lanes in both
+      directions (tests/crash_battery.py, tests/pycrash_battery.py): 40
+      crash trials, 0 failures. One python-sqlite3 quirk found on the way,
+      reproduced WITHOUT sqlb: a long-lived python connection + externally
+      deleted `-wal`/`-shm` + a new connection in the SAME process reads
+      wal-frame offsets from stale in-process state and fails with
+      "disk I/O error" — a fresh process is always fine, so sqlb's
+      one-connection model is unaffected.
+    - Results (bench.py WAL rows + the interleaved A/B): insert-autocommit
+      — sqlb's own commit path gets ~34% faster than its delete-mode path
+      (interleaved A/B: 10.6 s → 6.9 s for 2000 commits: one fsync, no
+      journal file); but WAL removes delete-mode's per-commit journal file
+      from PYTHON too, and pysqlite drops further still (14.2 s → 5.1 s,
+      0.36x of its own journal path), so the row reads 1.36x — what
+      remains is the interpreted per-commit cost (parse + the byte-loop
+      frame checksum, ~1 ms/commit) against pysqlite's C commit.
+      insert-txn-wal stays at parity (0.96x final window, 1.19x earlier —
+      single-commit rows move; one commit per run, so the
+      close-checkpoint cost cancels the fsync saving). The autocommit
+      control row is unchanged (0.74x in every window, A/B included).
+
 ## Fairness notes
 
 - The SQLite side of insert-autocommit/scan/lookup pays CPython FFI per
@@ -566,10 +686,13 @@ parity (the journal equalized the commit-dominated rows). What is left:
    open+query 14.24x → ~1-2x, scan 0.64x). What remains in that lane is
    per-statement round-trip cost (pipelining removes it: point-lookup
    0.48x) and the engine gap itself (items 1-2).
-4. **WAL** — the rollback journal (entry 19) closed crash-rollback
-   durability; WAL would add concurrent readers (readers never block the
-   writer) and fold the per-commit journal cycle into one append +
-   checkpoint, which is where SQLite's commit-heavy numbers improve
-   further. Note the trade is already visible in the numbers: sqlb's
-   journal-per-commit still comes out under SQLite's default on
-   autocommit (0.74x) — WAL would widen that.
+4. ~~**WAL**~~ — **done (entry 23)**: `PRAGMA journal_mode=WAL` folds the
+   per-commit journal cycle into one append + `fdatasync`, in SQLite's
+   exact frame format, cross-compatible both directions including
+   `kill -9` crashes. sqlb's own autocommit commit path got ~33% faster
+   (10.6 s → 7.1 s per 2000 commits); against python the row reads 1.37x
+   because WAL also removes delete-mode's journal file from pysqlite's
+   commit (14.3 s → 5.2 s) — the residual is the interpreted per-commit
+   cost (items 1-2). Concurrent readers (readers never block the writer)
+   would need the `-shm` wal-index and multi-connection runtime, which
+   v1 deliberately leaves out.

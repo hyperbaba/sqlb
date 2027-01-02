@@ -172,6 +172,28 @@ priv fn run_stmt(mut db: Db, stmt: sqlb.parser.Stmt, sql: str, binds: [sqlb.valu
         sqlb.schema.reload_in_place(mut db.store, mut db.schema)?
         return sqlb.exec.StmtResult.Done
     }
+    // PRAGMA journal_mode: read it (one row) or switch it. The mode is a
+    // database property and switches commit synchronously, like sqlite.
+    if stmt is .Pragma { name, value } {
+        if name != "journal_mode" {
+            fail sqlb.exec.ExecError.Unsupported { what: "pragma ${name}" }
+        }
+        if value is Option.None {
+            let m = sqlb.store.Store.journal_mode(db.store)
+            return sqlb.exec.StmtResult.Rows(["journal_mode"], [[sqlb.value.Value.Text(m)]])
+        }
+        let v: str = ""
+        if value is Option.Some(x) {
+            v = x
+        }
+        let lv = std.text.ascii_lower_str(v)
+        if lv != "wal" && lv != "delete" {
+            fail sqlb.exec.ExecError.Unsupported { what: "journal_mode ${v}" }
+        }
+        let got = sqlb.store.Store.set_journal_mode(mut db.store, lv)?
+        let _ = got
+        return sqlb.exec.StmtResult.Done
+    }
     // DDL statements replace the schema, so they hand the schema functions
     // an owned copy. DDL is rare (a handful of statements per script), so
     // the clone here keeps the DML path below copy-free.

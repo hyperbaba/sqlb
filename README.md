@@ -53,6 +53,15 @@ pysqlite outright (point-lookup **0.48x**); request-response clients pay
 ~35-40 µs of round trip per statement, which is the honest number for a
 naive client.
 
+**WAL mode** (`PRAGMA journal_mode=WAL`, SQLite's frame format, both
+directions crash-tested): sqlb's own autocommit commit path runs ~34%
+faster than its delete-mode path (interleaved A/B: 10.6 s → 6.9 s per
+2000 commits — one `fdatasync`, no journal file), but WAL removes
+delete-mode's journal file from pysqlite's commit too (14.2 s → 5.1 s),
+so the WAL autocommit row reads 1.36x — the interpreted per-commit cost
+is what is left standing. Single-commit workloads stay at parity
+(insert-txn-wal 0.96x: the close-checkpoint cancels the fsync saving).
+
 **sqlb beats the SQLite C library through its Python client on six of
 eleven workloads and matches three more within window noise** — rowid
 point lookups (0.59x), full scans (0.67–0.69x — sqlb formats every output
@@ -83,13 +92,29 @@ inherits the same story: a server killed mid-write leaves its journal for
 the next open — CLI, python, or a fresh server connection — to roll back
 (`tests/server_crash_battery.py`).
 
-The cost is one extra file write + fsync per commit (~3.5 ms on the test
-disk): commit-dominated workloads now sit at parity with journal-ON
-SQLite, and the autocommit row — where sqlb still wins 0.74x — measures
-the leaner per-commit path (5.2 ms vs SQLite's 6.8 ms, both two-fsync
-journaled commits) against journal-OFF SQLite's 19.3 ms total, which
-fsyncs nothing and so has nothing to compare against. WAL, journal modes
-(`TRUNCATE`/`PERSIST`) and `PRAGMA synchronous` are roadmap items.
+`PRAGMA journal_mode=WAL` switches to SQLite's write-ahead log format,
+byte-for-byte compatible in both directions: commits append frames to
+`<db>-wal` (SQLite's frame layout and cumulative checksum chain) with a
+single `fdatasync` — no journal file, and the db file itself is untouched
+until a checkpoint. Reads are served from an in-memory wal index rebuilt
+on open; closing the database runs the checkpoint (frames fold into the db
+file, `-wal`/`-shm` removed), so the file is always self-contained. A
+python-written hot wal is recovered by sqlb (and vice versa), including
+`kill -9` crashes in both directions; sqlb can even append its own commits
+onto a wal python left behind. No `-shm` file is written (single-writer
+v1; python readers rebuild the index from `-wal`), and there is no
+auto-checkpoint — the wal lives for the life of a session.
+
+The cost of delete mode is one extra file write + fsync per commit (~3.5 ms
+on the test disk): commit-dominated workloads sit at parity with
+journal-ON SQLite, and the autocommit row — where sqlb still wins 0.74x —
+measures the leaner per-commit path (5.2 ms vs SQLite's 6.8 ms, both
+two-fsync journaled commits) against journal-OFF SQLite's 19.3 ms total,
+which fsyncs nothing and so has nothing to compare against. In WAL mode
+sqlb's autocommit commit path runs ~34% faster than its own delete-mode
+path (one fsync, no journal file; interleaved A/B: 10.6 s → 6.9 s per 2000
+commits); the remaining journal modes (`TRUNCATE`/`PERSIST`) and
+`PRAGMA synchronous` are roadmap items.
 
 ## What works
 
@@ -107,17 +132,18 @@ fsyncs nothing and so has nothing to compare against. WAL, journal modes
   tree walk; leaves whose replacement records grew past the free space are
   emptied and repaired through the ordinary insert path)
 - Transactions (`BEGIN`/`COMMIT`/`ROLLBACK`), crash-safe commits via
-  SQLite's rollback journal (`kill -9` tested in both directions against
-  CPython's sqlite3), persistent SQLite-format files,
-  CLI one-shot + REPL with the sqlite3 shell's list-mode output
-- 113 tests: codec boundary vectors from the C source, randomized b-tree
+  SQLite's rollback journal **and** WAL mode (`PRAGMA journal_mode=WAL`,
+  both `kill -9` tested in both directions against CPython's sqlite3),
+  persistent SQLite-format files, CLI one-shot + REPL with the sqlite3
+  shell's list-mode output
+- 124 tests: codec boundary vectors from the C source, randomized b-tree
   fuzz against sorted models (including index trees under random
   collation/direction KeyInfos), end-to-end SQL
 
-Not yet: joins, aggregates, `GROUP BY`, WAL, `VACUUM`,
-`REINDEX`, `WITHOUT ROWID`, `PRAGMA` statements. The full deviation list is
-in [ARCHITECTURE.md](ARCHITECTURE.md) — everything unsupported fails cleanly
-with a SQLite-style error, never misexecutes.
+Not yet: joins, aggregates, `GROUP BY`, `VACUUM`, `REINDEX`,
+`WITHOUT ROWID`, `PRAGMA` statements beyond `journal_mode`. The full
+deviation list is in [ARCHITECTURE.md](ARCHITECTURE.md) — everything
+unsupported fails cleanly with a SQLite-style error, never misexecutes.
 
 ## Build & run
 
@@ -126,7 +152,7 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain.
 ```sh
 blood build        # produces ./sqlb
 scripts/pgo.sh     # optional: profile-guided build, ~10% faster writes
-blood test         # 120 tests
+blood test         # 124 tests
 python3 bench/bench.py --runs 5 --rows 20000   # reproduce the benchmarks
 python3 bench/server_bench.py --runs 3         # the server-mode lane
 scripts/test-capi.sh   # build the shared library + run the C API test

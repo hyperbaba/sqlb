@@ -260,6 +260,70 @@ def main():
     record("insert-autocommit-off", "same, sqlite journal+synchronous OFF",
            (0, 0), best_of(lite_ac(False), runs))
 
+    # -- WAL-mode write paths --------------------------------------------------
+    # Both sides run in WAL mode: one fdatasync per commit (the wal), no
+    # journal file. The close is part of the timing on both sides — sqlb's
+    # CLI exits through the close-checkpoint, and pysqlite's close() does the
+    # same — so the durability-complete lifecycle is what's measured.
+    wal_txn_script = write_script("txn_wal.sql",
+                                  ["PRAGMA journal_mode=WAL", SCHEMA.rstrip(";"), "BEGIN"] + inserts + ["COMMIT"])
+
+    def sqlb_wal_txn():
+        db = os.path.join(WORK, "txn_wal.db")
+        fresh(db)
+        el = run_sqlb(db, wal_txn_script)
+        verify(db, n)
+        return el
+
+    def lite_wal_txn():
+        def go():
+            db = os.path.join(WORK, "txn_wal_lite.db")
+            fresh(db)
+            c = sqlite3.connect(db)
+            c.execute("PRAGMA journal_mode=WAL")
+            t0 = time.monotonic()
+            c.executescript(open(wal_txn_script).read())
+            c.close()
+            el = time.monotonic() - t0
+            verify(db, n)
+            return el
+        return go
+
+    record("insert-txn-wal", "%d rows, one transaction; WAL both sides, close included" % n,
+           best_of(sqlb_wal_txn, runs), best_of(lite_wal_txn(), runs))
+
+    def sqlb_wal_ac():
+        db = os.path.join(WORK, "ac_wal.db")
+        fresh(db)
+        # Seed through a first CLI run (the WAL mode persists in the header);
+        # the timed run is the autocommit inserts alone, like the journal lane.
+        run_sqlb(db, write_script("ac_wal_seed.sql", ["PRAGMA journal_mode=WAL", SCHEMA.rstrip(";")]))
+        el = run_sqlb(db, ac_script)
+        verify(db, na)
+        return el
+
+    def lite_wal_ac():
+        def go():
+            db = os.path.join(WORK, "ac_wal_lite.db")
+            fresh(db)
+            c = sqlite3.connect(db)
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute(SCHEMA)
+            c.commit()
+            c.close()
+            t0 = time.monotonic()
+            c = sqlite3.connect(db, isolation_level=None)
+            for s in inserts[:na]:
+                c.execute(s)
+            c.close()
+            el = time.monotonic() - t0
+            verify(db, na)
+            return el
+        return go
+
+    record("insert-autocommit-wal", "%d rows, per-statement commit; WAL both sides, close included" % na,
+           best_of(sqlb_wal_ac, runs), best_of(lite_wal_ac(), runs))
+
     # -- read/update/delete workloads on a seeded copy -----------------------
     seed = os.path.join(WORK, "seed.db")
     seed_db(seed, n)

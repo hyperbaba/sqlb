@@ -77,6 +77,16 @@ c = sqlite3.connect('$WORK/upd0.db'); c.execute('DROP INDEX ix'); c.commit()"
     run_sqlb "$WORK/q.db" "SELECT * FROM t WHERE n >= 400 AND n <= 410"
     run_sqlb "$WORK/q.db" "SELECT * FROM t WHERE id = 12345"
     run_sqlb "$WORK/q.db" "SELECT * FROM t WHERE n = 500"
+
+    # WAL write paths: frame build + checksums per commit (txn and
+    # autocommit variants), and the close-checkpoint of each
+    cp "$SEED" "$WORK/wal.db"
+    run_sqlb "$WORK/wal.db" "PRAGMA journal_mode=WAL"
+    "$WORK/sqlb.pgen" "$WORK/wal.db" < "$WORK/ins.sql" >/dev/null 2>&1
+    { grep -v -e '^BEGIN;$' -e '^COMMIT;$' "$WORK/ins.sql" || true; } | head -5000 > "$WORK/walac.sql"
+    cp "$SEED" "$WORK/walac.db"
+    run_sqlb "$WORK/walac.db" "PRAGMA journal_mode=WAL"
+    "$WORK/sqlb.pgen" "$WORK/walac.db" < "$WORK/walac.sql" >/dev/null 2>&1
 done
 
 echo "[3/3] merge + optimized build"

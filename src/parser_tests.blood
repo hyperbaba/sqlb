@@ -340,3 +340,19 @@ test "a signed ? is rejected, and ? where an operand cannot be is a syntax error
     let r2: Option<Stmt> = try { .Some(parse_one("SELECT ? + 1 FROM t")?) } catch { _ => .None }
     assert r2 is .None
 }
+
+test "pragma journal_mode parses with and without a value, name lowercased" {
+    let s1 = parse_one("PRAGMA journal_mode;")?
+    assert s1 == .Pragma { name: "journal_mode", value: .None }
+    let s2 = parse_one("PRAGMA journal_mode = WAL;")?
+    assert s2 == .Pragma { name: "journal_mode", value: .Some("WAL") }
+    // The value keeps its case (the executor lowercases it); the NAME is
+    // lowercased so PRAGMA JOURNAL_MODE matches too.
+    let s3 = parse_one("pragma Journal_Mode=delete")?
+    assert s3 == .Pragma { name: "journal_mode", value: .Some("delete") }
+    // A missing name or value is a syntax error.
+    let r1: Option<Stmt> = try { .Some(parse_one("PRAGMA ;")?) } catch { _ => .None }
+    assert r1 is .None
+    let r2: Option<Stmt> = try { .Some(parse_one("PRAGMA journal_mode =;")?) } catch { _ => .None }
+    assert r2 is .None
+}
